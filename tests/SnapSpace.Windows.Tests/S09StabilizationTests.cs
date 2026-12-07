@@ -224,17 +224,17 @@ public class S09StabilizationTests
         // 2. Cancellation after window 1 modified preserves snapshot for window 1.
         var normalService = new WindowPlacementService(
             basePlatform,
-            options: new WindowPlacementOptions(SettleDelayMs: 15, MaxSettleChecks: 1));
+            options: new WindowPlacementOptions(SettleDelayMs: 60, MaxSettleChecks: 1));
         using var cts = new CancellationTokenSource();
-        cts.CancelAfter(5);
+        cts.CancelAfter(15);
         BatchPlacementResult cancelledBatch = await normalService.ApplyBatchAsync(
             [
                 new WindowPlacementRequest(id1, new PhysicalRect(14, 14, 1200, 1000)),
                 new WindowPlacementRequest(id2, new PhysicalRect(1212, 14, 2546, 1000))
             ],
             cts.Token);
-        if (cancelledBatch.Outcomes.Any(o => o.StateModified))
-            Assert.True(normalService.CanUndo);
+        Assert.True(cancelledBatch.Outcomes[0].StateModified);
+        Assert.True(normalService.CanUndo);
 
         // 3. Undo verifies restored geometry & retains snapshot if transient Timeout occurs.
         var verifyService = new WindowPlacementService(
@@ -257,10 +257,13 @@ public class S09StabilizationTests
         Assert.False(verifyService.CanUndo);
 
         // 4. If window clamps min size on restore, Undo reports PartialOrDegraded rather than false ExactSuccess.
+        var id3 = new WindowIdentity(922, 2003, 1, 100);
+        var state3 = new FakeWindowState { Identity = id3 }; // default PreNativeBounds width = 816
+        basePlatform.AddOrUpdateWindow(state3);
         await verifyService.ApplyBatchAsync(
-            [new WindowPlacementRequest(id2, new PhysicalRect(1212, 14, 2546, 1000))],
+            [new WindowPlacementRequest(id3, new PhysicalRect(1212, 14, 2546, 1000))],
             TestContext.Current.CancellationToken);
-        state2.MinWidth = 1000; // forces restored width to clamp above PreNativeBounds (816)
+        state3.MinWidth = 1000; // forces restored width to clamp above PreNativeBounds (816)
         UndoTransactionResult? degradedUndo = await verifyService.UndoLastAsync(TestContext.Current.CancellationToken);
         Assert.NotNull(degradedUndo);
         Assert.Equal(PlacementStatus.PartialOrDegraded, degradedUndo.Outcomes[0].Status);
