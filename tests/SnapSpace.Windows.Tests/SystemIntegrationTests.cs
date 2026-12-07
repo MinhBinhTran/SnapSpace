@@ -129,7 +129,11 @@ public class SystemIntegrationTests
             Assert.NotNull(primary);
             primary.ActivationRequested += (_, _) => signaled.Set();
 
-            SingleInstance? secondary = Task.Run(() => SingleInstance.TryAcquire(appId)).GetAwaiter().GetResult();
+            SingleInstance? secondary = Task.Factory.StartNew(
+                () => SingleInstance.TryAcquire(appId),
+                TestContext.Current.CancellationToken,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).GetAwaiter().GetResult();
             Assert.Null(secondary);
 
             Assert.True(signaled.Wait(TimeSpan.FromSeconds(2)));

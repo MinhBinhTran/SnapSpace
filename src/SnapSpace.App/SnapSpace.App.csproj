@@ -8,6 +8,12 @@
     <OutputType>WinExe</OutputType>
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\SnapSpace.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>SnapSpace</Product>
+    <Description>Windows 11 desktop window layout utility with visible gaps.</Description>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="SnapSpace.Windows.Tests" />
