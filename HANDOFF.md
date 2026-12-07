@@ -1,11 +1,12 @@
-# Bàn giao S01.1
+# Bàn giao dự án SnapSpace
 
-Shell dùng chrome Windows chuẩn và preview tĩnh 67:33 co giãn đồng tỷ lệ. Bản trước và bản sửa đều qua ba vòng maximize/restore bằng lệnh hệ thống trên màn hình kiểm tra. Bản sửa đã được kiểm tra bố cục WPF ở năm kích thước. Chưa tái hiện được lỗi maximize/restore qua đúng thao tác người dùng đã dùng.
+**Trạng thái hiện tại:** Session 01 (`S01 Project Foundation` và `S01.1 Window Shell Bugfix`) đã được chủ dự án nghiệm thu. Quá trình chuyển giao sang môi trường cộng tác GitHub (`M00` và `M01`) đã hoàn tất phần chuẩn bị tài liệu. Session 02 chưa bắt đầu.
 
-## Nghiệm thu Gate C
+## Tóm tắt nền tảng hiện có
+- Solution `SnapSpace.slnx` gồm `SnapSpace.Core` (`net10.0`), `SnapSpace.Windows` (`net10.0-windows`), `SnapSpace.App` (WPF `net10.0-windows`) và 2 project test xUnit (`Microsoft.Testing.Platform`).
+- Shell WPF dùng native Windows chrome, Dark Mode mặc định, góc bo Windows 11, accent `#849BFF`, manifest `PerMonitorV2` / `asInvoker`, Single Instance qua `Mutex`, và preview tĩnh `67:33` co giãn đồng tỷ lệ qua `Viewbox`.
 
-1. Chạy `dotnet run --project src/SnapSpace.App -c Release --no-build`. Thử nút Maximize/Restore, nhấp đúp thanh tiêu đề, Win+Up/Win+Down và Alt+Space rồi chọn lệnh tương ứng. Xác nhận vùng tối đa hóa đúng và khôi phục về bounds trước đó.
-2. Kéo cạnh từ cửa sổ rộng về gần kích thước tối thiểu. Kiểm tra không chồng nội dung, preview không méo, có thể cuộn dọc khi cần và Windows Snap hoạt động. Điều hướng nội dung bằng Tab là N/A vì shell chỉ có nội dung tĩnh.
-3. Chạy lệnh ở terminal thứ hai. Xác nhận lần mở thứ hai thoát sạch và cửa sổ thứ nhất vẫn chạy. Sau khi đóng cửa sổ thứ nhất, mở lại để xác nhận khởi động bình thường.
-
-Xem báo cáo chi tiết trong `report/` và [roadmap tám phiên](docs/ROADMAP.md). Chờ người dùng nghiệm thu S01.1 và phê duyệt trước khi bắt đầu S02 Core Window Engine.
+## Bước tiếp theo
+1. Đọc [START_HERE.md](START_HERE.md) và [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
+2. Thực hiện **Session 02 — Gate A** theo tài liệu thiết kế tại [docs/sessions/S02_GATE_A.md](docs/sessions/S02_GATE_A.md) cho **Core Window Engine**.
+3. Theo ủy quyền tự chủ `S02`–`S08`, tạo nhánh `feature/s02-window-engine` từ `main` để triển khai Gate B, kiểm chứng Gate C và mở/merge Pull Request vào `main` sau khi mọi kiểm tra đạt (`PASS`), trừ khi phát sinh điểm nghẽn hoặc thay đổi lớn cần ý kiến chủ dự án.

@@ -1,6 +1,6 @@
 # Roadmap tám phiên
 
-Gate A kiểm tra và xác nhận phạm vi. Gate B triển khai trong phạm vi đã duyệt. Cuối mỗi gate cập nhật báo cáo và kết quả nghiệm thu, sau đó dừng để người dùng đánh giá.
+Gate A kiểm tra và lập thiết kế kỹ thuật. Gate B triển khai trên nhánh tính năng. Gate C kiểm chứng và cập nhật báo cáo/tài liệu bàn giao. Từ S02 đến S08, nhà phát triển và AI agent được ủy quyền tự chủ hoàn thành Gate A → Gate B → Gate C và merge Pull Request vào `main` sau khi kiểm chứng đạt, chỉ dừng xin ý kiến chủ dự án khi có điểm nghẽn, thay đổi lớn về kiến trúc/yêu cầu hoặc hạng mục nghiệm thu thủ công không thể tự thực hiện.
 
 | Phiên | Phạm vi |
 | --- | --- |
