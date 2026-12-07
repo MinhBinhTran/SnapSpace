@@ -10,6 +10,9 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SnapSpace.Windows.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../SnapSpace.Core/SnapSpace.Core.csproj" />
     <ProjectReference Include="../SnapSpace.Windows/SnapSpace.Windows.csproj" />
   </ItemGroup>

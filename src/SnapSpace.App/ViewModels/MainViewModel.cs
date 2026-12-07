@@ -1,0 +1,604 @@
+using System.Collections.ObjectModel;
+using System.Windows;
+using SnapSpace.App.Themes;
+using SnapSpace.Core;
+using SnapSpace.Core.Geometry;
+using SnapSpace.Core.Layouts;
+using SnapSpace.Core.Windows;
+using SnapSpace.Windows.Engine;
+using SnapSpace.Windows.Native;
+
+namespace SnapSpace.App.ViewModels;
+
+internal enum AppTab
+{
+    Layouts,
+    Settings
+}
+
+internal enum StatusSeverity
+{
+    Info,
+    Success,
+    Warning,
+    Error
+}
+
+internal sealed record MonitorOptionItem(MonitorInfo Monitor, string DisplayName)
+{
+    public static MonitorOptionItem FromMonitor(MonitorInfo monitor)
+    {
+        int scalePercent = (int)Math.Round(monitor.Dpi.DpiX * 100.0 / SnapSpace.Core.Geometry.DpiScale.StandardDpi);
+        string primaryTag = monitor.IsPrimary ? " (Chính)" : string.Empty;
+        string label = $"{monitor.DeviceName}{primaryTag} · {monitor.WorkArea.Width}×{monitor.WorkArea.Height} · {scalePercent}%";
+        return new MonitorOptionItem(monitor, label);
+    }
+}
+
+internal sealed record ThemeOptionItem(AppThemeMode Mode, string DisplayName);
+
+internal sealed class MainViewModel : ObservableObject
+{
+    private readonly IWindowPlatform platform;
+    private readonly WindowDiscoveryService discoveryService;
+    private readonly WindowPlacementService placementService;
+    private readonly LayoutApplicationService layoutApplicationService;
+
+    private AppTab activeTab = AppTab.Layouts;
+    private MonitorOptionItem? selectedMonitor;
+    private LayoutPresetItemViewModel? selectedLayout;
+    private int outerGapDip = LayoutDefaults.OuterGapDip;
+    private int innerGapDip = LayoutDefaults.InnerGapDip;
+    private ComputedLayout? currentPreviewLayout;
+    private IReadOnlyDictionary<int, string>? zoneLabels;
+    private string? layoutValidationError;
+    private bool allowRestoreMaximized;
+    private AppThemeMode selectedThemeMode = AppThemeMode.Dark;
+    private bool isBusy;
+    private string statusMessage = "Chọn bố cục và cửa sổ để sắp xếp.";
+    private StatusSeverity statusSeverity = StatusSeverity.Info;
+
+    public MainViewModel()
+        : this(new Win32WindowPlatform())
+    {
+    }
+
+    public MainViewModel(IWindowPlatform platform)
+    {
+        this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
+        discoveryService = new WindowDiscoveryService(this.platform);
+        placementService = new WindowPlacementService(this.platform, discoveryService);
+        layoutApplicationService = new LayoutApplicationService(placementService);
+
+        Monitors = new ObservableCollection<MonitorOptionItem>();
+        Layouts = new ObservableCollection<LayoutPresetItemViewModel>(
+            BuiltInLayouts.All.Select(layout => new LayoutPresetItemViewModel(layout)));
+        WindowOptions = new ObservableCollection<WindowOptionItem> { WindowOptionItem.Empty };
+        ZoneAssignments = new ObservableCollection<ZoneAssignmentItemViewModel>();
+        ThemeOptions = new ObservableCollection<ThemeOptionItem>
+        {
+            new(AppThemeMode.Dark, "Tối (Mặc định)"),
+            new(AppThemeMode.Light, "Sáng"),
+            new(AppThemeMode.System, "Theo hệ thống")
+        };
+
+        RefreshCommand = new RelayCommand(RefreshEnvironment, () => !IsBusy);
+        AutoAssignCommand = new RelayCommand(AutoAssignWindows, () => !IsBusy && HasEligibleWindows);
+        ResetGapsCommand = new RelayCommand(ResetGaps, () => !IsBusy);
+        ApplyCommand = new AsyncRelayCommand(ApplyAsync, () => CanApply);
+        UndoCommand = new AsyncRelayCommand(UndoAsync, () => CanUndo);
+        SelectLayoutsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Layouts);
+        SelectSettingsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Settings);
+
+        selectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
+        RefreshEnvironment();
+    }
+
+    public event EventHandler<AppThemeMode>? ThemeChanged;
+
+    public ObservableCollection<MonitorOptionItem> Monitors { get; }
+    public ObservableCollection<LayoutPresetItemViewModel> Layouts { get; }
+    public ObservableCollection<WindowOptionItem> WindowOptions { get; }
+    public ObservableCollection<ZoneAssignmentItemViewModel> ZoneAssignments { get; }
+    public ObservableCollection<ThemeOptionItem> ThemeOptions { get; }
+
+    public RelayCommand RefreshCommand { get; }
+    public RelayCommand AutoAssignCommand { get; }
+    public RelayCommand ResetGapsCommand { get; }
+    public AsyncRelayCommand ApplyCommand { get; }
+    public AsyncRelayCommand UndoCommand { get; }
+    public RelayCommand SelectLayoutsTabCommand { get; }
+    public RelayCommand SelectSettingsTabCommand { get; }
+
+    public AppTab ActiveTab
+    {
+        get => activeTab;
+        set
+        {
+            if (!SetProperty(ref activeTab, value))
+                return;
+
+            OnPropertyChanged(nameof(IsLayoutsTab));
+            OnPropertyChanged(nameof(IsSettingsTab));
+        }
+    }
+
+    public bool IsLayoutsTab => ActiveTab == AppTab.Layouts;
+    public bool IsSettingsTab => ActiveTab == AppTab.Settings;
+
+    public MonitorOptionItem? SelectedMonitor
+    {
+        get => selectedMonitor;
+        set
+        {
+            if (!SetProperty(ref selectedMonitor, value))
+                return;
+
+            RecomputeAllPreviews();
+            OnPropertyChanged(nameof(OuterGapPx));
+            OnPropertyChanged(nameof(InnerGapPx));
+            RaiseCommandStates();
+        }
+    }
+
+    public LayoutPresetItemViewModel? SelectedLayout
+    {
+        get => selectedLayout;
+        set
+        {
+            if (!SetProperty(ref selectedLayout, value))
+                return;
+
+            RebuildZoneAssignments();
+            RecomputeCurrentPreview();
+            RaiseCommandStates();
+        }
+    }
+
+    public int OuterGapDip
+    {
+        get => outerGapDip;
+        set
+        {
+            int clamped = Math.Clamp(value, LayoutGapLimits.MinOuterGapDip, LayoutGapLimits.MaxOuterGapDip);
+            if (!SetProperty(ref outerGapDip, clamped))
+                return;
+
+            OnPropertyChanged(nameof(OuterGapPx));
+            RecomputeAllPreviews();
+            RaiseCommandStates();
+        }
+    }
+
+    public int InnerGapDip
+    {
+        get => innerGapDip;
+        set
+        {
+            int clamped = Math.Clamp(value, LayoutGapLimits.MinInnerGapDip, LayoutGapLimits.MaxInnerGapDip);
+            if (!SetProperty(ref innerGapDip, clamped))
+                return;
+
+            OnPropertyChanged(nameof(InnerGapPx));
+            RecomputeAllPreviews();
+            RaiseCommandStates();
+        }
+    }
+
+    public int OuterGapPx => SelectedMonitor?.Monitor.Dpi.ScaleX(OuterGapDip) ?? OuterGapDip;
+    public int InnerGapPx => SelectedMonitor?.Monitor.Dpi.ScaleX(InnerGapDip) ?? InnerGapDip;
+
+    public ComputedLayout? CurrentPreviewLayout
+    {
+        get => currentPreviewLayout;
+        private set => SetProperty(ref currentPreviewLayout, value);
+    }
+
+    public IReadOnlyDictionary<int, string>? ZoneLabels
+    {
+        get => zoneLabels;
+        private set => SetProperty(ref zoneLabels, value);
+    }
+
+    public string? LayoutValidationError
+    {
+        get => layoutValidationError;
+        private set
+        {
+            if (!SetProperty(ref layoutValidationError, value))
+                return;
+
+            OnPropertyChanged(nameof(HasLayoutValidationError));
+        }
+    }
+
+    public bool HasLayoutValidationError => !string.IsNullOrWhiteSpace(LayoutValidationError);
+
+    public bool AllowRestoreMaximized
+    {
+        get => allowRestoreMaximized;
+        set
+        {
+            if (!SetProperty(ref allowRestoreMaximized, value))
+                return;
+
+            RefreshWindows();
+        }
+    }
+
+    public AppThemeMode SelectedThemeMode
+    {
+        get => selectedThemeMode;
+        set
+        {
+            if (!SetProperty(ref selectedThemeMode, value))
+                return;
+
+            ThemeManager.ApplyTheme(Application.Current, value);
+            ThemeChanged?.Invoke(this, value);
+        }
+    }
+
+    public bool IsBusy
+    {
+        get => isBusy;
+        private set
+        {
+            if (!SetProperty(ref isBusy, value))
+                return;
+
+            RaiseCommandStates();
+        }
+    }
+
+    public string StatusMessage
+    {
+        get => statusMessage;
+        private set => SetProperty(ref statusMessage, value);
+    }
+
+    public StatusSeverity StatusSeverity
+    {
+        get => statusSeverity;
+        private set => SetProperty(ref statusSeverity, value);
+    }
+
+    public int EligibleWindowCount => Math.Max(0, WindowOptions.Count - 1);
+
+    public bool HasEligibleWindows => EligibleWindowCount > 0;
+
+    public bool CanApply =>
+        !IsBusy
+        && SelectedMonitor is not null
+        && SelectedLayout is not null
+        && !HasLayoutValidationError
+        && ZoneAssignments.Any(z => z.SelectedWindow?.Identity is not null);
+
+    public bool CanUndo => !IsBusy && placementService.CanUndo;
+
+    public void RefreshEnvironment()
+    {
+        string? previousMonitorId = SelectedMonitor?.Monitor.Id;
+        IReadOnlyList<MonitorInfo> monitors = platform.EnumerateMonitors();
+
+        Monitors.Clear();
+        foreach (MonitorInfo monitor in monitors)
+            Monitors.Add(MonitorOptionItem.FromMonitor(monitor));
+
+        MonitorOptionItem? match = Monitors.FirstOrDefault(m =>
+            string.Equals(m.Monitor.Id, previousMonitorId, StringComparison.OrdinalIgnoreCase))
+            ?? Monitors.FirstOrDefault(m => m.Monitor.IsPrimary)
+            ?? Monitors.FirstOrDefault();
+
+        selectedMonitor = match;
+        OnPropertyChanged(nameof(SelectedMonitor));
+        OnPropertyChanged(nameof(OuterGapPx));
+        OnPropertyChanged(nameof(InnerGapPx));
+
+        RefreshWindows();
+        RebuildZoneAssignments();
+        RecomputeAllPreviews();
+        RaiseCommandStates();
+    }
+
+    public void RefreshWindows()
+    {
+        var previousHandles = ZoneAssignments
+            .Where(z => z.SelectedWindow?.Identity is not null)
+            .ToDictionary(z => z.ZoneIndex, z => z.SelectedWindow!.Identity!.Value.Handle);
+
+        IReadOnlyList<WindowCandidate> candidates = discoveryService.GetEligibleWindows(
+            new WindowDiscoveryOptions(IncludeMaximized: AllowRestoreMaximized));
+
+        WindowOptions.Clear();
+        WindowOptions.Add(WindowOptionItem.Empty);
+
+        foreach (WindowCandidate candidate in candidates)
+        {
+            string title = string.IsNullOrWhiteSpace(candidate.Title)
+                ? $"({candidate.ClassName})"
+                : candidate.Title;
+            if (candidate.VisualState == WindowVisualState.Maximized)
+                title = $"[Phóng to] {title}";
+
+            WindowOptions.Add(new WindowOptionItem(candidate.Identity, title));
+        }
+
+        OnPropertyChanged(nameof(EligibleWindowCount));
+        OnPropertyChanged(nameof(HasEligibleWindows));
+
+        foreach (ZoneAssignmentItemViewModel zone in ZoneAssignments)
+        {
+            if (previousHandles.TryGetValue(zone.ZoneIndex, out long handle))
+            {
+                WindowOptionItem found = WindowOptions.FirstOrDefault(w => w.Identity?.Handle == handle)
+                    ?? WindowOptionItem.Empty;
+                zone.SetSelectedWindowSilently(found);
+            }
+            else if (zone.SelectedWindow is null)
+            {
+                zone.SetSelectedWindowSilently(WindowOptionItem.Empty);
+            }
+        }
+
+        if (!HasEligibleWindows && StatusSeverity == StatusSeverity.Info)
+            SetStatus("Hiện chưa phát hiện cửa sổ nào đủ điều kiện sắp xếp.", StatusSeverity.Info);
+
+        UpdateZoneLabels();
+        RaiseCommandStates();
+    }
+
+    public void AutoAssignWindows()
+    {
+        IReadOnlyList<WindowOptionItem> available = WindowOptions
+            .Where(w => w.Identity is not null)
+            .ToArray();
+
+        for (int i = 0; i < ZoneAssignments.Count; i++)
+        {
+            WindowOptionItem next = i < available.Count ? available[i] : WindowOptionItem.Empty;
+            ZoneAssignments[i].SetSelectedWindowSilently(next);
+        }
+
+        UpdateZoneLabels();
+        RaiseCommandStates();
+
+        if (available.Count > ZoneAssignments.Count)
+        {
+            SetStatus(
+                $"Đã gán {ZoneAssignments.Count} cửa sổ đầu tiên; còn {available.Count - ZoneAssignments.Count} cửa sổ chưa gán.",
+                StatusSeverity.Info);
+        }
+        else if (available.Count > 0)
+        {
+            SetStatus($"Đã tự động gán {available.Count} cửa sổ vào bố cục.", StatusSeverity.Info);
+        }
+    }
+
+    public void ResetGaps()
+    {
+        OuterGapDip = LayoutDefaults.OuterGapDip;
+        InnerGapDip = LayoutDefaults.InnerGapDip;
+    }
+
+    public void ClearStatus()
+    {
+        SetStatus("Sẵn sàng.", StatusSeverity.Info);
+    }
+
+    internal async Task ApplyAsync()
+    {
+        if (!CanApply || SelectedMonitor is null || SelectedLayout is null)
+            return;
+
+        var assignments = ZoneAssignments
+            .Where(z => z.SelectedWindow?.Identity is not null)
+            .Select(z => new ZoneWindowAssignment(z.ZoneIndex, z.SelectedWindow!.Identity!.Value))
+            .ToArray();
+
+        if (assignments.Length == 0)
+        {
+            SetStatus("Vui lòng chọn ít nhất một cửa sổ trước khi áp dụng.", StatusSeverity.Warning);
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            var gaps = new GapSettings(OuterGapDip, InnerGapDip);
+            LayoutApplicationResult result = await layoutApplicationService.ApplyLayoutAsync(
+                SelectedMonitor.Monitor,
+                SelectedLayout.Definition,
+                gaps,
+                assignments,
+                allowRestoreMaximized: AllowRestoreMaximized);
+
+            if (!result.ValidationSucceeded || result.PlacementResult is null)
+            {
+                SetStatus(result.ErrorMessage ?? "Không thể áp dụng bố cục.", StatusSeverity.Error);
+                return;
+            }
+
+            BatchPlacementResult batch = result.PlacementResult;
+            int exactCount = batch.Outcomes.Count(o => o.Status == PlacementStatus.ExactSuccess);
+            int partialCount = batch.Outcomes.Count(o => o.Status == PlacementStatus.PartialOrDegraded);
+            int skippedOrFailed = batch.Outcomes.Count - exactCount - partialCount;
+
+            if (skippedOrFailed == 0 && partialCount == 0)
+            {
+                SetStatus($"Đã sắp xếp thành công {exactCount} cửa sổ theo bố cục {SelectedLayout.Name}.", StatusSeverity.Success);
+            }
+            else if (exactCount + partialCount > 0)
+            {
+                string detail = batch.Outcomes
+                    .Where(o => o.Status is PlacementStatus.Skipped or PlacementStatus.Failed or PlacementStatus.PartialOrDegraded)
+                    .Select(o => o.ReasonCode.ToString())
+                    .Distinct()
+                    .Aggregate((a, b) => $"{a}, {b}");
+                SetStatus(
+                    $"Áp dụng hoàn tất một phần: {exactCount} chính xác, {partialCount} giới hạn, {skippedOrFailed} bỏ qua/lỗi ({detail}).",
+                    StatusSeverity.Warning);
+            }
+            else
+            {
+                SetStatus("Không có cửa sổ nào được đặt thành công (cửa sổ có thể đã đóng hoặc bị từ chối quyền).", StatusSeverity.Error);
+            }
+        }
+        finally
+        {
+            IsBusy = false;
+            RefreshWindows();
+            RaiseCommandStates();
+        }
+    }
+
+    internal async Task UndoAsync()
+    {
+        if (!CanUndo)
+            return;
+
+        IsBusy = true;
+        try
+        {
+            UndoTransactionResult? undo = await placementService.UndoLastAsync();
+            if (undo is null)
+            {
+                SetStatus("Không có thao tác nào để hoàn tác.", StatusSeverity.Info);
+                return;
+            }
+
+            int okCount = undo.Outcomes.Count(o => o.Status == PlacementStatus.ExactSuccess);
+            int total = undo.Outcomes.Count;
+            if (okCount == total)
+            {
+                SetStatus($"Đã hoàn tác vị trí của {okCount} cửa sổ.", StatusSeverity.Success);
+            }
+            else
+            {
+                SetStatus($"Hoàn tác một phần: {okCount}/{total} cửa sổ được khôi phục.", StatusSeverity.Warning);
+            }
+        }
+        finally
+        {
+            IsBusy = false;
+            RefreshWindows();
+            RaiseCommandStates();
+        }
+    }
+
+    private void RebuildZoneAssignments()
+    {
+        var previousByZone = ZoneAssignments.ToDictionary(z => z.ZoneIndex, z => z.SelectedWindow);
+        ZoneAssignments.Clear();
+
+        if (SelectedLayout is null)
+            return;
+
+        for (int i = 0; i < SelectedLayout.ZoneCount; i++)
+        {
+            var item = new ZoneAssignmentItemViewModel(i, OnZoneWindowSelectionChanged);
+            WindowOptionItem initial = previousByZone.TryGetValue(i, out WindowOptionItem? prev) && prev is not null
+                ? prev
+                : WindowOptionItem.Empty;
+            item.SetSelectedWindowSilently(initial);
+            ZoneAssignments.Add(item);
+        }
+
+        UpdateZoneLabels();
+    }
+
+    private void OnZoneWindowSelectionChanged(ZoneAssignmentItemViewModel changedZone, WindowOptionItem? selected)
+    {
+        if (selected?.Identity is WindowIdentity chosenId)
+        {
+            foreach (ZoneAssignmentItemViewModel other in ZoneAssignments)
+            {
+                if (!ReferenceEquals(other, changedZone)
+                    && other.SelectedWindow?.Identity is WindowIdentity otherId
+                    && otherId.Handle == chosenId.Handle)
+                {
+                    other.SetSelectedWindowSilently(WindowOptionItem.Empty);
+                }
+            }
+        }
+
+        UpdateZoneLabels();
+        RaiseCommandStates();
+    }
+
+    private void UpdateZoneLabels()
+    {
+        var labels = new Dictionary<int, string>();
+        foreach (ZoneAssignmentItemViewModel zone in ZoneAssignments)
+        {
+            if (zone.SelectedWindow?.Identity is not null)
+                labels[zone.ZoneIndex] = zone.SelectedWindow.DisplayName;
+        }
+
+        ZoneLabels = labels;
+    }
+
+    private void RecomputeAllPreviews()
+    {
+        MonitorInfo? monitor = SelectedMonitor?.Monitor;
+        var gaps = new GapSettings(OuterGapDip, InnerGapDip);
+
+        foreach (LayoutPresetItemViewModel preset in Layouts)
+        {
+            if (monitor is null)
+            {
+                preset.PreviewLayout = null;
+                continue;
+            }
+
+            LayoutComputationResult res = LayoutEngine.Compute(preset.Definition, gaps, monitor.WorkArea, monitor.Dpi);
+            preset.PreviewLayout = res.IsSuccess ? res.Layout : null;
+        }
+
+        RecomputeCurrentPreview();
+    }
+
+    private void RecomputeCurrentPreview()
+    {
+        if (SelectedMonitor is null || SelectedLayout is null)
+        {
+            CurrentPreviewLayout = null;
+            LayoutValidationError = "Không tìm thấy màn hình khả dụng.";
+            return;
+        }
+
+        LayoutComputationResult res = LayoutEngine.Compute(
+            SelectedLayout.Definition,
+            new GapSettings(OuterGapDip, InnerGapDip),
+            SelectedMonitor.Monitor.WorkArea,
+            SelectedMonitor.Monitor.Dpi);
+
+        if (res.IsSuccess && res.Layout is not null)
+        {
+            CurrentPreviewLayout = res.Layout;
+            LayoutValidationError = null;
+        }
+        else
+        {
+            CurrentPreviewLayout = null;
+            LayoutValidationError = res.ErrorMessage ?? "Khoảng cách quá lớn so với kích thước màn hình.";
+        }
+    }
+
+    private void SetStatus(string message, StatusSeverity severity)
+    {
+        StatusMessage = message;
+        StatusSeverity = severity;
+    }
+
+    private void RaiseCommandStates()
+    {
+        OnPropertyChanged(nameof(CanApply));
+        OnPropertyChanged(nameof(CanUndo));
+        RefreshCommand.RaiseCanExecuteChanged();
+        AutoAssignCommand.RaiseCanExecuteChanged();
+        ResetGapsCommand.RaiseCanExecuteChanged();
+        ApplyCommand.RaiseCanExecuteChanged();
+        UndoCommand.RaiseCanExecuteChanged();
+    }
+}

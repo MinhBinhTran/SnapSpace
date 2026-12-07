@@ -3,6 +3,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
   </PropertyGroup>
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -11,6 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="3.2.2" />
+    <ProjectReference Include="../../src/SnapSpace.App/SnapSpace.App.csproj" />
     <ProjectReference Include="../../src/SnapSpace.Windows/SnapSpace.Windows.csproj" />
   </ItemGroup>
 </Project>
