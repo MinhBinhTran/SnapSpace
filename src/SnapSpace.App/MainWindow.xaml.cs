@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -13,11 +14,23 @@ public partial class MainWindow : Window
 {
     private const int WmSettingChange = 0x001A;
     private const int WmDisplayChange = 0x007E;
+    private const int WmPowerBroadcast = 0x0218;
+    private const int WmDeviceChange = 0x0219;
+    private const int WmDpiChanged = 0x02E0;
+    private const int SpiSetWorkArea = 0x002F;
+    private const int PbtApmResumeSuspend = 0x0007;
+    private const int PbtApmResumeAutomatic = 0x0012;
+    private const int PbtPowerSettingChange = 0x8013;
+    private const int DbtDevNodesChanged = 0x0007;
+    private static readonly Guid GuidLidSwitchStateChange = new("BA3E0F4D-B817-4094-A2D1-D56379E6A0F3");
+    private static readonly Guid GuidConsoleDisplayState = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
     private readonly MainViewModel viewModel;
     private readonly bool smokeExitOnClose;
     private readonly Action? onHiddenToTray;
     private HwndSource? hwndSource;
+    private IntPtr lidPowerNotifyHandle;
+    private IntPtr displayPowerNotifyHandle;
     private bool allowExplicitClose;
 
     public MainWindow()
@@ -47,6 +60,7 @@ public partial class MainWindow : Window
         IntPtr handle = new WindowInteropHelper(this).Handle;
         hwndSource = HwndSource.FromHwnd(handle);
         hwndSource?.AddHook(WndProc);
+        RegisterDisplayPowerNotifications(handle);
         viewModel.InitializeInteraction(handle);
     }
 
@@ -87,6 +101,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        UnregisterDisplayPowerNotifications();
         if (hwndSource is { IsDisposed: false })
             hwndSource.RemoveHook(WndProc);
         hwndSource = null;
@@ -140,12 +155,65 @@ public partial class MainWindow : Window
         }
 
         if (msg == WmSettingChange)
+        {
             viewModel.RefreshSystemThemeIfActive();
+            if (wParam.ToInt32() == SpiSetWorkArea)
+                viewModel.NotifyDisplayEnvironmentEvent("WorkAreaChanged");
+        }
         else if (msg == WmDisplayChange)
-            viewModel.OnDisplayTopologyChanged();
+        {
+            viewModel.NotifyDisplayEnvironmentEvent("WM_DISPLAYCHANGE");
+        }
+        else if (msg == WmDpiChanged)
+        {
+            viewModel.NotifyDisplayEnvironmentEvent("WM_DPICHANGED");
+        }
+        else if (msg == WmPowerBroadcast)
+        {
+            int pbt = wParam.ToInt32();
+            if (pbt is PbtApmResumeAutomatic or PbtApmResumeSuspend or PbtPowerSettingChange)
+                viewModel.NotifyDisplayEnvironmentEvent("WM_POWERBROADCAST");
+        }
+        else if (msg == WmDeviceChange && wParam.ToInt32() == DbtDevNodesChanged)
+        {
+            viewModel.NotifyDisplayEnvironmentEvent("WM_DEVICECHANGE");
+        }
 
         return IntPtr.Zero;
     }
+
+    private void RegisterDisplayPowerNotifications(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero)
+            return;
+
+        Guid lidGuid = GuidLidSwitchStateChange;
+        Guid dispGuid = GuidConsoleDisplayState;
+        lidPowerNotifyHandle = RegisterPowerSettingNotification(handle, ref lidGuid, 0);
+        displayPowerNotifyHandle = RegisterPowerSettingNotification(handle, ref dispGuid, 0);
+    }
+
+    private void UnregisterDisplayPowerNotifications()
+    {
+        if (lidPowerNotifyHandle != IntPtr.Zero)
+        {
+            _ = UnregisterPowerSettingNotification(lidPowerNotifyHandle);
+            lidPowerNotifyHandle = IntPtr.Zero;
+        }
+
+        if (displayPowerNotifyHandle != IntPtr.Zero)
+        {
+            _ = UnregisterPowerSettingNotification(displayPowerNotifyHandle);
+            displayPowerNotifyHandle = IntPtr.Zero;
+        }
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {

@@ -1,14 +1,17 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using SnapSpace.App.Themes;
 using SnapSpace.App.Windows;
 using SnapSpace.Core;
+using SnapSpace.Core.Display;
 using SnapSpace.Core.Geometry;
 using SnapSpace.Core.Interaction;
 using SnapSpace.Core.Layouts;
 using SnapSpace.Core.Settings;
 using SnapSpace.Core.Windows;
+using SnapSpace.Windows.Display;
 using SnapSpace.Windows.Engine;
 using SnapSpace.Windows.Interaction;
 using SnapSpace.Windows.Native;
@@ -37,9 +40,36 @@ internal sealed record MonitorOptionItem(MonitorInfo Monitor, string DisplayName
     {
         int scalePercent = (int)Math.Round(monitor.Dpi.DpiX * 100.0 / SnapSpace.Core.Geometry.DpiScale.StandardDpi);
         string primaryTag = monitor.IsPrimary ? " (Chính)" : string.Empty;
-        string label = $"{monitor.DeviceName}{primaryTag} · {monitor.WorkArea.Width}×{monitor.WorkArea.Height} · {scalePercent}%";
+        string connTag = monitor.ConnectorKind switch
+        {
+            DisplayConnectorKind.Internal => "Laptop",
+            DisplayConnectorKind.External => "Ngoài",
+            _ => string.Empty
+        };
+        string oriTag = monitor.Orientation is DisplayOrientation.Portrait or DisplayOrientation.PortraitFlipped
+            ? " · Dọc"
+            : string.Empty;
+        string namePart = !string.IsNullOrWhiteSpace(monitor.FriendlyName) && !string.Equals(monitor.FriendlyName, monitor.DeviceName, StringComparison.OrdinalIgnoreCase)
+            ? $"{monitor.FriendlyName} [{monitor.DeviceName}]"
+            : monitor.DeviceName;
+        string connPart = string.IsNullOrEmpty(connTag) ? string.Empty : $" · {connTag}";
+        int hz = (int)Math.Round(monitor.RefreshRateHz);
+        string label = $"{namePart}{primaryTag}{connPart} · {monitor.WorkArea.Width}×{monitor.WorkArea.Height}{oriTag} · {scalePercent}% · {hz} Hz";
         return new MonitorOptionItem(monitor, label);
     }
+}
+
+internal sealed record DisplayProfileItemViewModel(string Id, string Name, DisplayTopologyKind TopologyKind)
+{
+    public string DisplayLabel => TopologyKind switch
+    {
+        DisplayTopologyKind.LaptopOnly => $"{Name} (Laptop)",
+        DisplayTopologyKind.ExternalOnly => $"{Name} (Màn ngoài)",
+        DisplayTopologyKind.Extended => $"{Name} (Mở rộng)",
+        DisplayTopologyKind.Duplicated => $"{Name} (Nhân bản)",
+        DisplayTopologyKind.MultiMonitor => $"{Name} (Đa màn)",
+        _ => Name
+    };
 }
 
 internal sealed record ThemeOptionItem(AppThemeMode Mode, string DisplayName);
@@ -55,6 +85,9 @@ internal sealed class MainViewModel : ObservableObject
     private readonly SettingsStore? settingsStore;
     private readonly StartupRegistrationService? startupService;
     private readonly DispatcherTimer? saveDebounceTimer;
+    private readonly DisplayProfileManager profileManager = new();
+    private readonly DisplayChangeCoordinator displayChangeCoordinator;
+    private CancellationTokenSource? activePlacementCts;
     private DragMoveMonitorService? dragMoveMonitorService;
     private ZoneOverlayWindow? zoneOverlayWindow;
     private QuickLayoutWindow? quickLayoutWindow;
@@ -63,6 +96,12 @@ internal sealed class MainViewModel : ObservableObject
     private AppTab activeTab = AppTab.Layouts;
     private MonitorOptionItem? selectedMonitor;
     private LayoutPresetItemViewModel? selectedLayout;
+    private DisplayProfileItemViewModel? selectedDisplayProfile;
+    private bool autoSwitchDisplayProfiles = true;
+    private bool notifyOnDisplayProfileChange;
+    private string activeTopologySummary = "Đang nhận diện cấu hình màn hình...";
+    private string activeProfileModeBadge = "Tự động";
+    private bool isApplyingProfilePreferences;
     private int outerGapDip = LayoutDefaults.OuterGapDip;
     private int innerGapDip = LayoutDefaults.InnerGapDip;
     private ComputedLayout? currentPreviewLayout;
@@ -113,12 +152,18 @@ internal sealed class MainViewModel : ObservableObject
         hotkeyService = new GlobalHotkeyService(hotkeyPlatform);
         hotkeyService.HotkeyPressed += OnHotkeyPressed;
 
+        displayChangeCoordinator = new DisplayChangeCoordinator(
+            this.platform,
+            OnSettledTopologyChanged,
+            CancelActiveOperationsForTopologyChange);
+
         if (Application.Current is not null)
         {
             systemThemeSubscription = ThemeManager.SubscribeSystemThemeChanges(() =>
             {
                 Application.Current?.Dispatcher.BeginInvoke(RefreshSystemThemeIfActive);
             });
+            SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
         }
 
         if (this.settingsStore is not null && Application.Current is not null)
@@ -138,6 +183,7 @@ internal sealed class MainViewModel : ObservableObject
             startWithWindows = this.startupService.IsEnabled();
 
         Monitors = new ObservableCollection<MonitorOptionItem>();
+        DisplayProfiles = new ObservableCollection<DisplayProfileItemViewModel>();
         Layouts = new ObservableCollection<LayoutPresetItemViewModel>(
             BuiltInLayouts.All.Select(layout => new LayoutPresetItemViewModel(layout)));
         WindowOptions = new ObservableCollection<WindowOptionItem> { WindowOptionItem.Empty };
@@ -167,12 +213,15 @@ internal sealed class MainViewModel : ObservableObject
 
         selectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
         RefreshEnvironment();
+        ResolveAndApplyDisplayProfile(emitNotification: false);
     }
 
     public event EventHandler<AppThemeMode>? ThemeChanged;
     public event EventHandler? ExitRequested;
+    public event EventHandler<(string Title, string Message)>? DisplayProfileNotificationRequested;
 
     public ObservableCollection<MonitorOptionItem> Monitors { get; }
+    public ObservableCollection<DisplayProfileItemViewModel> DisplayProfiles { get; }
     public ObservableCollection<LayoutPresetItemViewModel> Layouts { get; }
     public ObservableCollection<WindowOptionItem> WindowOptions { get; }
     public ObservableCollection<ZoneAssignmentItemViewModel> ZoneAssignments { get; }
@@ -222,21 +271,28 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref selectedMonitor, value))
                 return;
 
-            if (value is not null && !suppressSaveScheduling)
+            if (value is not null && !suppressSaveScheduling && !isApplyingProfilePreferences)
             {
-                string preferredId = LayoutPresetManager.ResolvePreferredLayoutId(
-                    value.Monitor.Id,
-                    preferredLayoutByMonitor,
-                    Layouts.Select(l => l.Definition).ToArray(),
-                    SelectedLayout?.Id);
-
-                LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
-                    string.Equals(l.Id, preferredId, StringComparison.OrdinalIgnoreCase));
-                if (match is not null && !ReferenceEquals(match, SelectedLayout))
+                if (profileManager.ActiveProfile is DisplayProfile activeProfile)
                 {
-                    selectedLayout = match;
-                    OnPropertyChanged(nameof(SelectedLayout));
-                    RebuildZoneAssignments();
+                    ApplyMonitorPreferenceToUi(activeProfile, value.Monitor);
+                }
+                else
+                {
+                    string preferredId = LayoutPresetManager.ResolvePreferredLayoutId(
+                        value.Monitor.Id,
+                        preferredLayoutByMonitor,
+                        Layouts.Select(l => l.Definition).ToArray(),
+                        SelectedLayout?.Id);
+
+                    LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
+                        string.Equals(l.Id, preferredId, StringComparison.OrdinalIgnoreCase));
+                    if (match is not null && !ReferenceEquals(match, SelectedLayout))
+                    {
+                        selectedLayout = match;
+                        OnPropertyChanged(nameof(SelectedLayout));
+                        RebuildZoneAssignments();
+                    }
                 }
             }
 
@@ -247,6 +303,76 @@ internal sealed class MainViewModel : ObservableObject
         }
     }
 
+    public DisplayProfileItemViewModel? SelectedDisplayProfile
+    {
+        get => selectedDisplayProfile;
+        set
+        {
+            if (!SetProperty(ref selectedDisplayProfile, value) || value is null || isApplyingProfilePreferences || suppressSaveScheduling)
+                return;
+
+            DisplayProfile? selected = profileManager.SelectManualProfile(value.Id);
+            if (selected is not null)
+            {
+                if (AutoSwitchDisplayProfiles)
+                {
+                    autoSwitchDisplayProfiles = false;
+                    profileManager.AutoSwitchEnabled = false;
+                    OnPropertyChanged(nameof(AutoSwitchDisplayProfiles));
+                }
+
+                ActiveProfileModeBadge = "Thủ công";
+                if (SelectedMonitor is not null)
+                    ApplyMonitorPreferenceToUi(selected, SelectedMonitor.Monitor);
+                ScheduleSettingsSave();
+                SetStatus($"Đã chuyển sang hồ sơ \"{selected.Name}\" (không tự ý di chuyển cửa sổ).", StatusSeverity.Info);
+            }
+        }
+    }
+
+    public bool AutoSwitchDisplayProfiles
+    {
+        get => autoSwitchDisplayProfiles;
+        set
+        {
+            if (!SetProperty(ref autoSwitchDisplayProfiles, value))
+                return;
+
+            profileManager.AutoSwitchEnabled = value;
+            ActiveProfileModeBadge = value ? "Tự động" : "Thủ công";
+            if (value && !suppressSaveScheduling)
+            {
+                profileManager.ManualProfileId = null;
+                ResolveAndApplyDisplayProfile(emitNotification: false);
+            }
+            ScheduleSettingsSave();
+        }
+    }
+
+    public bool NotifyOnDisplayProfileChange
+    {
+        get => notifyOnDisplayProfileChange;
+        set
+        {
+            if (!SetProperty(ref notifyOnDisplayProfileChange, value))
+                return;
+
+            ScheduleSettingsSave();
+        }
+    }
+
+    public string ActiveTopologySummary
+    {
+        get => activeTopologySummary;
+        private set => SetProperty(ref activeTopologySummary, value);
+    }
+
+    public string ActiveProfileModeBadge
+    {
+        get => activeProfileModeBadge;
+        private set => SetProperty(ref activeProfileModeBadge, value);
+    }
+
     public LayoutPresetItemViewModel? SelectedLayout
     {
         get => selectedLayout;
@@ -255,8 +381,11 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref selectedLayout, value))
                 return;
 
-            if (value is not null && SelectedMonitor is not null && !suppressSaveScheduling)
+            if (value is not null && SelectedMonitor is not null && !suppressSaveScheduling && !isApplyingProfilePreferences)
+            {
                 preferredLayoutByMonitor[SelectedMonitor.Monitor.Id] = value.Id;
+                PersistCurrentMonitorPreferenceToProfile();
+            }
 
             RebuildZoneAssignments();
             RecomputeCurrentPreview();
@@ -274,6 +403,9 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref outerGapDip, clamped))
                 return;
 
+            if (!suppressSaveScheduling && !isApplyingProfilePreferences)
+                PersistCurrentMonitorPreferenceToProfile();
+
             OnPropertyChanged(nameof(OuterGapPx));
             RecomputeAllPreviews();
             RaiseCommandStates();
@@ -289,6 +421,9 @@ internal sealed class MainViewModel : ObservableObject
             int clamped = Math.Clamp(value, LayoutGapLimits.MinInnerGapDip, LayoutGapLimits.MaxInnerGapDip);
             if (!SetProperty(ref innerGapDip, clamped))
                 return;
+
+            if (!suppressSaveScheduling && !isApplyingProfilePreferences)
+                PersistCurrentMonitorPreferenceToProfile();
 
             OnPropertyChanged(nameof(InnerGapPx));
             RecomputeAllPreviews();
@@ -442,6 +577,8 @@ internal sealed class MainViewModel : ObservableObject
                 return;
 
             placementService.AnimationsEnabled = value;
+            if (!suppressSaveScheduling && !isApplyingProfilePreferences)
+                PersistCurrentMonitorPreferenceToProfile();
             ScheduleSettingsSave();
         }
     }
@@ -468,10 +605,161 @@ internal sealed class MainViewModel : ObservableObject
 
     public void OnDisplayTopologyChanged()
     {
+        CancelActiveOperationsForTopologyChange();
         platform.InvalidateMonitorCache();
-        dragMoveMonitorService?.NotifyDisplayTopologyChanged();
         RefreshEnvironment();
-        SetStatus("Phát hiện thay đổi cấu hình màn hình; đã làm mới danh sách màn hình.", StatusSeverity.Info);
+        ResolveAndApplyDisplayProfile(emitNotification: true);
+        SetStatus("Phát hiện thay đổi cấu hình màn hình; đã làm mới hồ sơ và danh sách màn hình.", StatusSeverity.Info);
+    }
+
+    public void NotifyDisplayEnvironmentEvent(string reason)
+    {
+        displayChangeCoordinator.NotifyDisplayEvent(reason);
+    }
+
+    internal DisplayProfileManager DisplayProfileManager => profileManager;
+    internal DisplayChangeCoordinator DisplayChangeCoordinator => displayChangeCoordinator;
+
+    private void CancelActiveOperationsForTopologyChange()
+    {
+        try
+        {
+            activePlacementCts?.Cancel();
+        }
+        catch
+        {
+            // Ignore cancellation race.
+        }
+        dragMoveMonitorService?.NotifyDisplayTopologyChanged();
+    }
+
+    private void OnSystemPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+            NotifyDisplayEnvironmentEvent("PowerResume");
+    }
+
+    private void OnSettledTopologyChanged(DisplayTopologySnapshot snapshot)
+    {
+        void ApplyOnUi()
+        {
+            RefreshEnvironment();
+            ResolveAndApplyDisplayProfile(emitNotification: true, precomputedTopology: snapshot);
+            ScheduleSettingsSave();
+        }
+
+        Dispatcher? d = Application.Current?.Dispatcher;
+        if (d is not null && !d.CheckAccess())
+            d.BeginInvoke((Action)ApplyOnUi);
+        else
+            ApplyOnUi();
+    }
+
+    private void ResolveAndApplyDisplayProfile(bool emitNotification, DisplayTopologySnapshot? precomputedTopology = null)
+    {
+        IReadOnlyList<MonitorInfo> monitors = precomputedTopology?.ActiveMonitors
+            ?? Monitors.Select(m => m.Monitor).ToArray();
+        DisplayTopologySnapshot topology = precomputedTopology ?? DisplayTopologyDetector.Detect(monitors);
+
+        UpdateTopologySummary(topology);
+        ProfileResolutionResult res = profileManager.ResolveForTopology(
+            topology,
+            BuildSettingsSnapshot(),
+            Layouts.Select(l => l.Definition).ToArray());
+
+        SyncProfileListToUi(res.Profile);
+
+        if (SelectedMonitor is not null)
+            ApplyMonitorPreferenceToUi(res.Profile, SelectedMonitor.Monitor);
+
+        if (emitNotification && res.ProfileChanged && NotifyOnDisplayProfileChange)
+        {
+            DisplayProfileNotificationRequested?.Invoke(
+                this,
+                ("SnapSpace — Đã chuyển hồ sơ màn hình", $"Hồ sơ: {res.Profile.Name} ({topology.DisplayName})"));
+        }
+    }
+
+    private void UpdateTopologySummary(DisplayTopologySnapshot topology)
+    {
+        var tags = new List<string> { topology.DisplayName, $"{topology.ActiveMonitors.Count} màn hình" };
+        if (topology.HasMixedDpi)
+            tags.Add("Mixed DPI");
+        if (topology.HasMixedRefreshRate)
+            tags.Add("Mixed Hz");
+        ActiveTopologySummary = string.Join(" · ", tags);
+    }
+
+    private void SyncProfileListToUi(DisplayProfile activeProfile)
+    {
+        isApplyingProfilePreferences = true;
+        try
+        {
+            DisplayProfiles.Clear();
+            foreach (DisplayProfile p in profileManager.Profiles)
+                DisplayProfiles.Add(new DisplayProfileItemViewModel(p.Id, p.Name, p.TopologyKind));
+
+            selectedDisplayProfile = DisplayProfiles.FirstOrDefault(p =>
+                string.Equals(p.Id, activeProfile.Id, StringComparison.OrdinalIgnoreCase));
+            OnPropertyChanged(nameof(SelectedDisplayProfile));
+            ActiveProfileModeBadge = AutoSwitchDisplayProfiles ? "Tự động" : "Thủ công";
+        }
+        finally
+        {
+            isApplyingProfilePreferences = false;
+        }
+    }
+
+    private void ApplyMonitorPreferenceToUi(DisplayProfile profile, MonitorInfo monitor)
+    {
+        MonitorProfilePreference pref = profileManager.GetMonitorPreference(
+            profile,
+            monitor,
+            Layouts.Select(l => l.Definition).ToArray());
+
+        isApplyingProfilePreferences = true;
+        try
+        {
+            OuterGapDip = pref.OuterGapDip;
+            InnerGapDip = pref.InnerGapDip;
+            EnableAnimations = pref.EnableAnimations;
+
+            LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
+                string.Equals(l.Id, pref.LayoutId, StringComparison.OrdinalIgnoreCase))
+                ?? Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id)
+                ?? Layouts.FirstOrDefault();
+
+            if (match is not null && !ReferenceEquals(match, SelectedLayout))
+            {
+                selectedLayout = match;
+                OnPropertyChanged(nameof(SelectedLayout));
+                RebuildZoneAssignments();
+            }
+
+            RecomputeAllPreviews();
+            OnPropertyChanged(nameof(OuterGapPx));
+            OnPropertyChanged(nameof(InnerGapPx));
+            RaiseCommandStates();
+        }
+        finally
+        {
+            isApplyingProfilePreferences = false;
+        }
+    }
+
+    private void PersistCurrentMonitorPreferenceToProfile()
+    {
+        if (profileManager.ActiveProfile is not DisplayProfile activeProfile || SelectedMonitor is null)
+            return;
+
+        profileManager.UpdateMonitorPreference(
+            activeProfile,
+            SelectedMonitor.Monitor,
+            SelectedLayout?.Id ?? BuiltInLayouts.Default.Id,
+            OuterGapDip,
+            InnerGapDip,
+            EnableAnimations,
+            150);
     }
 
     public HotkeyRegistrationResult UpdateHotkey(HotkeyAction action, HotkeyGesture gesture)
@@ -761,6 +1049,9 @@ internal sealed class MainViewModel : ObservableObject
             EnableAnimations = s.EnableAnimations;
             EnableGlobalHotkeys = s.EnableGlobalHotkeys;
             EnableShiftDragOverlay = s.EnableShiftDragOverlay;
+            AutoSwitchDisplayProfiles = s.AutoSwitchDisplayProfiles;
+            NotifyOnDisplayProfileChange = s.NotifyOnDisplayProfileChange;
+            profileManager.LoadFromSettings(s);
 
             configuredHotkeys.Clear();
             foreach ((HotkeyAction action, HotkeyGesture defGesture) in HotkeyDefaults.All)
@@ -787,6 +1078,7 @@ internal sealed class MainViewModel : ObservableObject
             suppressSaveScheduling = false;
         }
 
+        ResolveAndApplyDisplayProfile(emitNotification: false);
         RecomputeAllPreviews();
         RaiseCommandStates();
 
@@ -835,6 +1127,11 @@ internal sealed class MainViewModel : ObservableObject
             AnimationDurationMs = 150,
             EnableGlobalHotkeys = EnableGlobalHotkeys,
             EnableShiftDragOverlay = EnableShiftDragOverlay,
+            AutoSwitchDisplayProfiles = AutoSwitchDisplayProfiles,
+            NotifyOnDisplayProfileChange = NotifyOnDisplayProfileChange,
+            ManualDisplayProfileId = profileManager.ManualProfileId,
+            LastActiveDisplayProfileId = profileManager.ActiveProfileId,
+            DisplayProfiles = profileManager.ExportToDtos(),
             Hotkeys = configuredHotkeys.ToDictionary(
                 kvp => kvp.Key.ToString(),
                 kvp => HotkeyGestureDto.FromGesture(kvp.Value),
@@ -988,6 +1285,9 @@ internal sealed class MainViewModel : ObservableObject
 
     public void DisposeInteraction()
     {
+        SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
+        displayChangeCoordinator.Dispose();
+
         systemThemeSubscription?.Dispose();
         systemThemeSubscription = null;
 
@@ -1166,6 +1466,9 @@ internal sealed class MainViewModel : ObservableObject
         }
 
         IsBusy = true;
+        var cts = new CancellationTokenSource();
+        activePlacementCts?.Dispose();
+        activePlacementCts = cts;
         try
         {
             var gaps = new GapSettings(OuterGapDip, InnerGapDip);
@@ -1174,7 +1477,9 @@ internal sealed class MainViewModel : ObservableObject
                 layout,
                 gaps,
                 assignments,
-                allowRestoreMaximized: AllowRestoreMaximized);
+                allowRestoreMaximized: AllowRestoreMaximized,
+                cancellationToken: cts.Token,
+                enableAnimationOverride: EnableAnimations);
 
             if (!result.ValidationSucceeded || result.PlacementResult is null)
             {
@@ -1232,6 +1537,9 @@ internal sealed class MainViewModel : ObservableObject
         }
 
         IsBusy = true;
+        var cts = new CancellationTokenSource();
+        activePlacementCts?.Dispose();
+        activePlacementCts = cts;
         try
         {
             var gaps = new GapSettings(OuterGapDip, InnerGapDip);
@@ -1240,7 +1548,9 @@ internal sealed class MainViewModel : ObservableObject
                 SelectedLayout.Definition,
                 gaps,
                 assignments,
-                allowRestoreMaximized: AllowRestoreMaximized);
+                allowRestoreMaximized: AllowRestoreMaximized,
+                cancellationToken: cts.Token,
+                enableAnimationOverride: EnableAnimations);
 
             if (!result.ValidationSucceeded || result.PlacementResult is null)
             {

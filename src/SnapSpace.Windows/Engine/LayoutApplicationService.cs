@@ -45,7 +45,9 @@ public sealed class LayoutApplicationService
         GapSettings gaps,
         IReadOnlyList<ZoneWindowAssignment> assignments,
         bool allowRestoreMaximized = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool? enableAnimationOverride = null,
+        int? animationDurationMsOverride = null)
     {
         ArgumentNullException.ThrowIfNull(monitor);
         ArgumentNullException.ThrowIfNull(layout);
@@ -103,7 +105,9 @@ public sealed class LayoutApplicationService
                 assignment.Window,
                 zone.Bounds,
                 monitor.Id,
-                AllowRestoreMaximized: allowRestoreMaximized));
+                AllowRestoreMaximized: allowRestoreMaximized,
+                EnableAnimationOverride: enableAnimationOverride,
+                AnimationDurationMsOverride: animationDurationMsOverride));
         }
 
         BatchPlacementResult placement = await placementService

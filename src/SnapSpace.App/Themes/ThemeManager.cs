@@ -12,8 +12,8 @@ public enum AppThemeMode
 
 internal static class ThemeManager
 {
-    private static readonly Uri DarkUri = new("Themes/DarkTheme.xaml", UriKind.Relative);
-    private static readonly Uri LightUri = new("Themes/LightTheme.xaml", UriKind.Relative);
+    private static readonly Uri DarkUri = new("/SnapSpace.App;component/Themes/DarkTheme.xaml", UriKind.Relative);
+    private static readonly Uri LightUri = new("/SnapSpace.App;component/Themes/LightTheme.xaml", UriKind.Relative);
 
     public static Func<bool> SystemDarkThemeDetector { get; set; } = IsWindowsAppsDarkThemeEnabled;
 

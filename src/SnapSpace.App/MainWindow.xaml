@@ -58,12 +58,24 @@
                     <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,16">
                         <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <StackPanel Margin="0,4,24,4" MinWidth="260">
+                            <StackPanel Margin="0,4,24,4" MinWidth="240">
                                 <TextBlock Text="Màn hình đích" FontSize="12" Foreground="{DynamicResource MutedTextBrush}"
                                            Margin="0,0,0,6" />
                                 <ComboBox ItemsSource="{Binding Monitors}" SelectedItem="{Binding SelectedMonitor}"
                                           DisplayMemberPath="DisplayName" Padding="8,6"
                                           AutomationProperties.Name="Chọn màn hình đích" />
+                            </StackPanel>
+
+                            <StackPanel Margin="0,4,24,4" MinWidth="220">
+                                <DockPanel Margin="0,0,0,6">
+                                    <TextBlock Text="Hồ sơ màn hình" FontSize="12" Foreground="{DynamicResource MutedTextBrush}" />
+                                    <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" FontSize="11.5"
+                                               Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold"
+                                               Text="{Binding ActiveProfileModeBadge, Mode=OneWay}" />
+                                </DockPanel>
+                                <ComboBox ItemsSource="{Binding DisplayProfiles}" SelectedItem="{Binding SelectedDisplayProfile}"
+                                          DisplayMemberPath="DisplayLabel" Padding="8,6"
+                                          AutomationProperties.Name="Chọn hồ sơ màn hình" />
                             </StackPanel>
 
                             <StackPanel Margin="0,4,20,4" Width="180">
@@ -379,6 +391,24 @@
                             <Button Content="Đặt lại phím tắt mặc định" Style="{StaticResource SecondaryButtonStyle}"
                                     Command="{Binding ResetHotkeysCommand}" HorizontalAlignment="Left"
                                     AutomationProperties.Name="Đặt lại toàn bộ phím tắt mặc định" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="Hồ sơ màn hình thích ứng (S10)" FontSize="14.5"
+                                       FontWeight="SemiBold" Margin="0,0,0,10" />
+                            <TextBlock Text="{Binding ActiveTopologySummary, Mode=OneWay}" FontSize="12"
+                                       Foreground="{DynamicResource AccentBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
+                            <CheckBox Content="Tự động chuyển hồ sơ khi thay đổi cấu hình màn hình (Laptop / Ngoài / Kép)"
+                                      IsChecked="{Binding AutoSwitchDisplayProfiles, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"
+                                      AutomationProperties.Name="Tự động chuyển hồ sơ màn hình" />
+                            <CheckBox Content="Hiển thị thông báo khay hệ thống khi hồ sơ màn hình thay đổi"
+                                      IsChecked="{Binding NotifyOnDisplayProfileChange, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}"
+                                      AutomationProperties.Name="Thông báo khi đổi hồ sơ màn hình" />
                         </StackPanel>
                     </Border>
 

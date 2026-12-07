@@ -129,6 +129,28 @@ internal static class NativeConstants
     public const int EnumCurrentSettings = -1;
     public const uint QdcOnlyActivePaths = 0x00000002;
     public const int DisplayConfigDeviceInfoGetSourceName = 1;
+    public const int DisplayConfigDeviceInfoGetTargetName = 2;
+
+    public const uint OutputTechnologyOther = 0xFFFFFFFF;
+    public const uint OutputTechnologyHd15 = 0;
+    public const uint OutputTechnologySvideo = 1;
+    public const uint OutputTechnologyCompositeVideo = 2;
+    public const uint OutputTechnologyComponentVideo = 3;
+    public const uint OutputTechnologyDvi = 4;
+    public const uint OutputTechnologyHdmi = 5;
+    public const uint OutputTechnologyLvds = 6;
+    public const uint OutputTechnologyDjpn = 8;
+    public const uint OutputTechnologySdi = 9;
+    public const uint OutputTechnologyDisplayPortExternal = 10;
+    public const uint OutputTechnologyDisplayPortEmbedded = 11;
+    public const uint OutputTechnologyUdiExternal = 12;
+    public const uint OutputTechnologyUdiEmbedded = 13;
+    public const uint OutputTechnologyInternal = 0x80000000;
+
+    public const uint RotationIdentity = 1;
+    public const uint RotationRotate90 = 2;
+    public const uint RotationRotate180 = 3;
+    public const uint RotationRotate270 = 4;
 
     public const uint CreateWaitableTimerManualReset = 0x00000001;
     public const uint CreateWaitableTimerHighResolution = 0x00000002;
@@ -241,4 +263,17 @@ internal unsafe struct DISPLAYCONFIG_SOURCE_DEVICE_NAME
 {
     public DISPLAYCONFIG_DEVICE_INFO_HEADER Header;
     public fixed char ViewGdiDeviceName[32];
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal unsafe struct DISPLAYCONFIG_TARGET_DEVICE_NAME
+{
+    public DISPLAYCONFIG_DEVICE_INFO_HEADER Header;
+    public uint Flags;
+    public uint OutputTechnology;
+    public ushort EdidManufactureId;
+    public ushort EdidProductCodeId;
+    public uint ConnectorInstance;
+    public fixed char MonitorFriendlyDeviceName[64];
+    public fixed char MonitorDevicePath[128];
 }

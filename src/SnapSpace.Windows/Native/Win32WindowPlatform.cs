@@ -6,10 +6,19 @@ namespace SnapSpace.Windows.Native;
 
 public sealed class Win32WindowPlatform : IWindowPlatform
 {
+    private sealed record CachedDisplayMetadata(
+        double RefreshRateHz,
+        string StableId,
+        string FriendlyName,
+        DisplayConnectorKind ConnectorKind,
+        DisplayOrientation Orientation,
+        bool IsDuplicated,
+        IReadOnlyList<string>? DuplicatedTargetStableIds);
+
     private readonly uint excludedProcessId;
     private readonly bool isCurrentProcessElevated;
-    private readonly object refreshRateCacheLock = new();
-    private Dictionary<string, double> refreshRateCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object displayCacheLock = new();
+    private Dictionary<string, CachedDisplayMetadata> displayMetadataCache = new(StringComparer.OrdinalIgnoreCase);
 
     public Win32WindowPlatform(uint? excludedProcessId = null)
     {
@@ -401,8 +410,8 @@ public sealed class Win32WindowPlatform : IWindowPlatform
 
     public void InvalidateMonitorCache()
     {
-        lock (refreshRateCacheLock)
-            refreshRateCache.Clear();
+        lock (displayCacheLock)
+            displayMetadataCache.Clear();
     }
 
     private RawWindowRecord? InspectWindowInternal(IntPtr hWnd, int zOrder, IntPtr shellWindow, IntPtr desktopWindow)
@@ -578,33 +587,66 @@ public sealed class Win32WindowPlatform : IWindowPlatform
             ? $"MON:{monitorBounds.Left},{monitorBounds.Top},{monitorBounds.Width}x{monitorBounds.Height}"
             : deviceName;
 
-        double refreshRateHz = GetOrQueryRefreshRateHz(deviceName);
-        return new MonitorInfo(id, deviceName, isPrimary, monitorBounds, workArea, dpi, refreshRateHz);
+        CachedDisplayMetadata meta = GetOrQueryDisplayMetadata(deviceName, monitorBounds);
+        return new MonitorInfo(
+            id,
+            deviceName,
+            isPrimary,
+            monitorBounds,
+            workArea,
+            dpi,
+            meta.RefreshRateHz,
+            meta.StableId,
+            meta.FriendlyName,
+            meta.ConnectorKind,
+            meta.Orientation,
+            meta.IsDuplicated,
+            meta.DuplicatedTargetStableIds);
     }
 
-    private double GetOrQueryRefreshRateHz(string deviceName)
+    private CachedDisplayMetadata GetOrQueryDisplayMetadata(string deviceName, PhysicalRect monitorBounds)
     {
         if (string.IsNullOrWhiteSpace(deviceName))
-            return 60.0;
-
-        lock (refreshRateCacheLock)
         {
-            if (refreshRateCache.TryGetValue(deviceName, out double cached))
+            DisplayOrientation fallbackOri = monitorBounds.Height > monitorBounds.Width
+                ? DisplayOrientation.Portrait
+                : DisplayOrientation.Landscape;
+            return new CachedDisplayMetadata(
+                60.0,
+                $"MON:{monitorBounds.Left},{monitorBounds.Top},{monitorBounds.Width}x{monitorBounds.Height}",
+                "Display",
+                DisplayConnectorKind.Unknown,
+                fallbackOri,
+                false,
+                null);
+        }
+
+        lock (displayCacheLock)
+        {
+            if (displayMetadataCache.TryGetValue(deviceName, out CachedDisplayMetadata? cached))
                 return cached;
 
-            if (refreshRateCache.Count == 0)
-                PopulateDisplayConfigRefreshRatesLocked(refreshRateCache);
+            if (displayMetadataCache.Count == 0)
+                PopulateDisplayConfigMetadataLocked(displayMetadataCache);
 
-            if (refreshRateCache.TryGetValue(deviceName, out cached))
+            if (displayMetadataCache.TryGetValue(deviceName, out cached))
                 return cached;
 
-            double fallbackHz = QueryEnumDisplaySettingsRefreshRateHz(deviceName);
-            refreshRateCache[deviceName] = fallbackHz;
-            return fallbackHz;
+            (double fallbackHz, DisplayOrientation fallbackOrientation) = QueryEnumDisplaySettingsFallback(deviceName, monitorBounds);
+            var fallbackMeta = new CachedDisplayMetadata(
+                fallbackHz,
+                $"GDI:{deviceName}:{monitorBounds.Width}x{monitorBounds.Height}",
+                deviceName,
+                DisplayConnectorKind.Unknown,
+                fallbackOrientation,
+                false,
+                null);
+            displayMetadataCache[deviceName] = fallbackMeta;
+            return fallbackMeta;
         }
     }
 
-    private static unsafe void PopulateDisplayConfigRefreshRatesLocked(Dictionary<string, double> cache)
+    private static unsafe void PopulateDisplayConfigMetadataLocked(Dictionary<string, CachedDisplayMetadata> cache)
     {
         try
         {
@@ -630,15 +672,11 @@ public sealed class Win32WindowPlatform : IWindowPlatform
                 return;
             }
 
+            var byGdiSource = new Dictionary<string, List<(DISPLAYCONFIG_PATH_INFO Path, string StableId, string Friendly, DisplayConnectorKind Connector, double Hz, DisplayOrientation Orientation)>>(StringComparer.OrdinalIgnoreCase);
+
             for (int i = 0; i < pathCount; i++)
             {
-                DISPLAYCONFIG_RATIONAL rate = paths[i].TargetInfo.RefreshRate;
-                if (rate.Denominator == 0 || rate.Numerator == 0)
-                    continue;
-
-                double hz = (double)rate.Numerator / rate.Denominator;
-                if (hz < 24.0 || hz > 480.0)
-                    continue;
+                DISPLAYCONFIG_PATH_INFO path = paths[i];
 
                 var srcName = new DISPLAYCONFIG_SOURCE_DEVICE_NAME
                 {
@@ -646,17 +684,87 @@ public sealed class Win32WindowPlatform : IWindowPlatform
                     {
                         Type = NativeConstants.DisplayConfigDeviceInfoGetSourceName,
                         Size = (uint)Marshal.SizeOf<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(),
-                        AdapterId = paths[i].SourceInfo.AdapterId,
-                        Id = paths[i].SourceInfo.Id
+                        AdapterId = path.SourceInfo.AdapterId,
+                        Id = path.SourceInfo.Id
                     }
                 };
 
-                if (NativeMethods.DisplayConfigGetDeviceInfo(ref srcName) == 0)
+                if (NativeMethods.DisplayConfigGetDeviceInfo(ref srcName) != 0)
+                    continue;
+
+                string gdiName = new string(srcName.ViewGdiDeviceName).TrimEnd('\0');
+                if (string.IsNullOrWhiteSpace(gdiName))
+                    continue;
+
+                double hz = 60.0;
+                DISPLAYCONFIG_RATIONAL rate = path.TargetInfo.RefreshRate;
+                if (rate.Denominator != 0 && rate.Numerator != 0)
                 {
-                    string gdiName = new string(srcName.ViewGdiDeviceName).TrimEnd('\0');
-                    if (!string.IsNullOrWhiteSpace(gdiName) && !cache.ContainsKey(gdiName))
-                        cache[gdiName] = Math.Round(hz, 2);
+                    double rawHz = (double)rate.Numerator / rate.Denominator;
+                    if (rawHz >= 24.0 && rawHz <= 480.0)
+                        hz = Math.Round(rawHz, 2);
                 }
+
+                DisplayOrientation orientation = path.TargetInfo.Rotation switch
+                {
+                    NativeConstants.RotationRotate90 => DisplayOrientation.Portrait,
+                    NativeConstants.RotationRotate180 => DisplayOrientation.LandscapeFlipped,
+                    NativeConstants.RotationRotate270 => DisplayOrientation.PortraitFlipped,
+                    _ => DisplayOrientation.Landscape
+                };
+
+                var tgtName = new DISPLAYCONFIG_TARGET_DEVICE_NAME
+                {
+                    Header = new DISPLAYCONFIG_DEVICE_INFO_HEADER
+                    {
+                        Type = NativeConstants.DisplayConfigDeviceInfoGetTargetName,
+                        Size = (uint)Marshal.SizeOf<DISPLAYCONFIG_TARGET_DEVICE_NAME>(),
+                        AdapterId = path.TargetInfo.AdapterId,
+                        Id = path.TargetInfo.Id
+                    }
+                };
+
+                string friendly = gdiName;
+                string stableId = $"GDI:{gdiName}";
+                DisplayConnectorKind connector = MapConnectorKind(path.TargetInfo.OutputTechnology);
+
+                if (NativeMethods.DisplayConfigGetDeviceInfo(ref tgtName) == 0)
+                {
+                    string f = new string(tgtName.MonitorFriendlyDeviceName).TrimEnd('\0').Trim();
+                    if (!string.IsNullOrWhiteSpace(f))
+                        friendly = f;
+
+                    if (connector == DisplayConnectorKind.Unknown)
+                        connector = MapConnectorKind(tgtName.OutputTechnology);
+
+                    string devPath = new string(tgtName.MonitorDevicePath).TrimEnd('\0').Trim();
+                    stableId = BuildStableTargetId(devPath, tgtName.EdidManufactureId, tgtName.EdidProductCodeId, tgtName.ConnectorInstance, friendly, gdiName);
+                }
+
+                if (!byGdiSource.TryGetValue(gdiName, out var list))
+                {
+                    list = new List<(DISPLAYCONFIG_PATH_INFO, string, string, DisplayConnectorKind, double, DisplayOrientation)>();
+                    byGdiSource[gdiName] = list;
+                }
+                list.Add((path, stableId, friendly, connector, hz, orientation));
+            }
+
+            foreach ((string gdiName, var entries) in byGdiSource)
+            {
+                var primaryEntry = entries[0];
+                bool isDuplicated = entries.Count >= 2;
+                IReadOnlyList<string>? dupIds = isDuplicated
+                    ? entries.Select(e => e.StableId).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                    : null;
+
+                cache[gdiName] = new CachedDisplayMetadata(
+                    primaryEntry.Hz,
+                    primaryEntry.StableId,
+                    primaryEntry.Friendly,
+                    primaryEntry.Connector,
+                    primaryEntry.Orientation,
+                    isDuplicated,
+                    dupIds);
             }
         }
         catch
@@ -665,20 +773,76 @@ public sealed class Win32WindowPlatform : IWindowPlatform
         }
     }
 
-    private static double QueryEnumDisplaySettingsRefreshRateHz(string deviceName)
+    private static string BuildStableTargetId(
+        string monitorDevicePath,
+        ushort mfgId,
+        ushort prodId,
+        uint connectorInstance,
+        string friendly,
+        string gdiName)
+    {
+        if (!string.IsNullOrWhiteSpace(monitorDevicePath))
+        {
+            // Extract stable PNP+Instance segment from \\?\DISPLAY#<PNP>#<INST>#{GUID}
+            int idx = monitorDevicePath.IndexOf("DISPLAY#", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string sub = monitorDevicePath[idx..];
+                int guidIdx = sub.IndexOf("#{", StringComparison.Ordinal);
+                if (guidIdx > 0)
+                    sub = sub[..guidIdx];
+                return sub.ToUpperInvariant();
+            }
+
+            return monitorDevicePath.ToUpperInvariant();
+        }
+
+        if (mfgId != 0 || prodId != 0)
+            return $"EDID:{mfgId:X4}-{prodId:X4}:{connectorInstance}";
+
+        return !string.IsNullOrWhiteSpace(friendly) && !string.Equals(friendly, gdiName, StringComparison.OrdinalIgnoreCase)
+            ? $"NAME:{friendly}"
+            : $"GDI:{gdiName}";
+    }
+
+    private static DisplayConnectorKind MapConnectorKind(uint outputTechnology) =>
+        outputTechnology switch
+        {
+            NativeConstants.OutputTechnologyInternal
+                or NativeConstants.OutputTechnologyLvds
+                or NativeConstants.OutputTechnologyDisplayPortEmbedded
+                or NativeConstants.OutputTechnologyUdiEmbedded => DisplayConnectorKind.Internal,
+            NativeConstants.OutputTechnologyOther => DisplayConnectorKind.Unknown,
+            _ => DisplayConnectorKind.External
+        };
+
+    private static (double RefreshRateHz, DisplayOrientation Orientation) QueryEnumDisplaySettingsFallback(
+        string deviceName,
+        PhysicalRect monitorBounds)
     {
         var dm = new DEVMODEW
         {
             dmSize = (ushort)Marshal.SizeOf<DEVMODEW>()
         };
-        if (NativeMethods.EnumDisplaySettingsExW(deviceName, NativeConstants.EnumCurrentSettings, ref dm, 0)
-            && dm.dmDisplayFrequency >= 24
-            && dm.dmDisplayFrequency <= 480)
+        if (NativeMethods.EnumDisplaySettingsExW(deviceName, NativeConstants.EnumCurrentSettings, ref dm, 0))
         {
-            return dm.dmDisplayFrequency;
+            double hz = dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 480
+                ? dm.dmDisplayFrequency
+                : 60.0;
+            DisplayOrientation ori = dm.dmDisplayOrientation switch
+            {
+                1 => DisplayOrientation.Portrait,
+                2 => DisplayOrientation.LandscapeFlipped,
+                3 => DisplayOrientation.PortraitFlipped,
+                _ => monitorBounds.Height > monitorBounds.Width ? DisplayOrientation.Portrait : DisplayOrientation.Landscape
+            };
+            return (hz, ori);
         }
 
-        return 60.0;
+        DisplayOrientation boundsOri = monitorBounds.Height > monitorBounds.Width
+            ? DisplayOrientation.Portrait
+            : DisplayOrientation.Landscape;
+        return (60.0, boundsOri);
     }
 
     private static unsafe string ReadWindowText(IntPtr hWnd)
