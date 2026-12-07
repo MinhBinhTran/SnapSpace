@@ -1,4 +1,5 @@
 using System.Windows;
+using SnapSpace.App.Themes;
 using SnapSpace.Windows;
 
 namespace SnapSpace.App;
@@ -18,6 +19,7 @@ public partial class App : Application
             return;
         }
 
+        ThemeManager.ApplyTheme(this, AppThemeMode.Dark);
         MainWindow = new MainWindow();
         MainWindow.Show();
     }

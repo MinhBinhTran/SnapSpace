@@ -1,0 +1,67 @@
+using System.Windows;
+using Microsoft.Win32;
+
+namespace SnapSpace.App.Themes;
+
+public enum AppThemeMode
+{
+    Dark,
+    Light,
+    System
+}
+
+internal static class ThemeManager
+{
+    private static readonly Uri DarkUri = new("Themes/DarkTheme.xaml", UriKind.Relative);
+    private static readonly Uri LightUri = new("Themes/LightTheme.xaml", UriKind.Relative);
+
+    public static bool ResolveIsDark(AppThemeMode mode) =>
+        mode switch
+        {
+            AppThemeMode.Dark => true,
+            AppThemeMode.Light => false,
+            AppThemeMode.System => IsWindowsAppsDarkThemeEnabled(),
+            _ => true
+        };
+
+    public static void ApplyTheme(Application? app, AppThemeMode mode)
+    {
+        if (app is null)
+            return;
+
+        bool isDark = ResolveIsDark(mode);
+        Uri targetUri = isDark ? DarkUri : LightUri;
+
+        var dictionaries = app.Resources.MergedDictionaries;
+        ResourceDictionary? existingTheme = dictionaries.FirstOrDefault(d =>
+            d.Source is not null
+            && (d.Source.OriginalString.Contains("DarkTheme.xaml", StringComparison.OrdinalIgnoreCase)
+                || d.Source.OriginalString.Contains("LightTheme.xaml", StringComparison.OrdinalIgnoreCase)));
+
+        var nextDict = new ResourceDictionary { Source = targetUri };
+        if (existingTheme is not null)
+        {
+            int index = dictionaries.IndexOf(existingTheme);
+            dictionaries[index] = nextDict;
+        }
+        else
+        {
+            dictionaries.Insert(0, nextDict);
+        }
+    }
+
+    private static bool IsWindowsAppsDarkThemeEnabled()
+    {
+        try
+        {
+            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            object? value = key?.GetValue("AppsUseLightTheme");
+            return value is int intVal ? intVal == 0 : true;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+}
