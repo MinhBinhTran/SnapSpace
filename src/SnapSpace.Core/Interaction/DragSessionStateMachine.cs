@@ -24,7 +24,9 @@ public sealed class DragSessionStateMachine
 
     private bool isActive;
     private WindowIdentity window;
-    private PhysicalRect startBounds;
+    private int baselineWidth;
+    private int baselineHeight;
+    private DpiScale baselineDpi;
     private bool isResize;
     private bool cancelled;
     private bool wasOverlayShowing;
@@ -37,11 +39,13 @@ public sealed class DragSessionStateMachine
     public bool IsCancelled => cancelled;
     public WindowIdentity ActiveWindow => window;
 
-    public void Start(WindowIdentity targetWindow, PhysicalRect startNativeBounds)
+    public void Start(WindowIdentity targetWindow, PhysicalRect startNativeBounds, DpiScale? startMonitorDpi = null)
     {
         isActive = targetWindow.Handle != 0 && startNativeBounds.IsValid;
         window = targetWindow;
-        startBounds = startNativeBounds;
+        baselineWidth = startNativeBounds.IsValid ? startNativeBounds.Width : 0;
+        baselineHeight = startNativeBounds.IsValid ? startNativeBounds.Height : 0;
+        baselineDpi = startMonitorDpi is { IsValid: true } dpi ? dpi : DpiScale.Standard;
         isResize = false;
         cancelled = !isActive;
         wasOverlayShowing = false;
@@ -57,18 +61,39 @@ public sealed class DragSessionStateMachine
         bool isShiftDown,
         bool isEscDown,
         MonitorInfo? cursorMonitor,
-        ComputedLayout? monitorLayout)
+        ComputedLayout? monitorLayout,
+        DpiScale? currentWindowDpi = null)
     {
         if (!isActive || cancelled)
             return new DragTickResult(false, null, null, null, true);
 
-        if (currentNativeBounds.IsValid
-            && (currentNativeBounds.Width != startBounds.Width || currentNativeBounds.Height != startBounds.Height))
+        if (currentNativeBounds.IsValid)
         {
-            isResize = true;
-            wasOverlayShowing = false;
-            lastHoveredZone = null;
-            return new DragTickResult(false, null, null, null, false);
+            int curW = currentNativeBounds.Width;
+            int curH = currentNativeBounds.Height;
+
+            if (curW != baselineWidth || curH != baselineHeight)
+            {
+                if (currentWindowDpi is { IsValid: true } newDpi
+                    && (newDpi.DpiX != baselineDpi.DpiX || newDpi.DpiY != baselineDpi.DpiY)
+                    && IsExpectedDpiScaleChange(baselineWidth, baselineHeight, baselineDpi, curW, curH, newDpi))
+                {
+                    baselineDpi = newDpi;
+                    baselineWidth = curW;
+                    baselineHeight = curH;
+                }
+                else
+                {
+                    isResize = true;
+                    wasOverlayShowing = false;
+                    lastHoveredZone = null;
+                    return new DragTickResult(false, null, null, null, false);
+                }
+            }
+            else if (currentWindowDpi is { IsValid: true } sameSizeNewDpi)
+            {
+                baselineDpi = sameSizeNewDpi;
+            }
         }
 
         if (isResize)
@@ -117,6 +142,32 @@ public sealed class DragSessionStateMachine
         }
     }
 
+    public DragEndResult EndWithFinalSample(
+        int cursorX,
+        int cursorY,
+        PhysicalRect currentNativeBounds,
+        bool isShiftDownAtEnd,
+        bool isEscDownAtEnd,
+        MonitorInfo? cursorMonitor,
+        ComputedLayout? monitorLayout,
+        DpiScale? currentWindowDpi = null)
+    {
+        if (!isActive)
+            return new DragEndResult(false, null, null, null, "No active drag session.");
+
+        _ = Tick(
+            cursorX,
+            cursorY,
+            currentNativeBounds,
+            isShiftDownAtEnd,
+            isEscDownAtEnd,
+            cursorMonitor,
+            monitorLayout,
+            currentWindowDpi);
+
+        return End(isShiftDownAtEnd);
+    }
+
     public DragEndResult End(bool isShiftDownAtEnd)
     {
         if (!isActive)
@@ -147,13 +198,36 @@ public sealed class DragSessionStateMachine
     {
         isActive = false;
         window = default;
-        startBounds = default;
+        baselineWidth = 0;
+        baselineHeight = 0;
+        baselineDpi = DpiScale.Standard;
         isResize = false;
         cancelled = false;
         wasOverlayShowing = false;
         lastMonitor = null;
         lastLayout = null;
         lastHoveredZone = null;
+    }
+
+    private static bool IsExpectedDpiScaleChange(
+        int oldW,
+        int oldH,
+        DpiScale oldDpi,
+        int newW,
+        int newH,
+        DpiScale newDpi)
+    {
+        if (oldW <= 0 || oldH <= 0 || !oldDpi.IsValid || !newDpi.IsValid)
+            return false;
+
+        double ratioX = (double)newDpi.DpiX / oldDpi.DpiX;
+        double ratioY = (double)newDpi.DpiY / oldDpi.DpiY;
+        double expectedW = oldW * ratioX;
+        double expectedH = oldH * ratioY;
+
+        bool widthMatches = newW >= (expectedW * 0.75) - 16 && newW <= (expectedW * 1.30) + 16;
+        bool heightMatches = newH >= (expectedH * 0.75) - 16 && newH <= (expectedH * 1.30) + 16;
+        return widthMatches && heightMatches;
     }
 
     private static LayoutZone? HitTestZone(int cursorX, int cursorY, ComputedLayout layout)
@@ -165,7 +239,6 @@ public sealed class DragSessionStateMachine
                 return zone;
         }
 
-        // Allow dropping when the cursor sits inside the inner gap close to a zone edge.
         LayoutZone? nearest = null;
         long bestDistSq = long.MaxValue;
         int maxDist = Math.Max(GapHitMarginPx, layout.InnerGapPx + 4);

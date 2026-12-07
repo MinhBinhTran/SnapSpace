@@ -77,6 +77,10 @@ internal sealed class MainViewModel : ObservableObject
     private bool startMinimizedToTray = true;
     private bool enableAnimations = true;
     private readonly Dictionary<string, string> preferredLayoutByMonitor = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<HotkeyAction, HotkeyGesture> configuredHotkeys = new(HotkeyDefaults.All);
+    private IDisposable? systemThemeSubscription;
+    private long lastAppliedOverlaySequence;
+    private bool hasCompletedStartupConsent;
     private bool isSettingsWriteProtected;
     private bool suppressSaveScheduling;
     private string hotkeyStatusMessage = "Phím tắt mặc định: Ctrl+Alt+Space (Quick Layout), Ctrl+Alt+Z (Hoàn tác), Ctrl+Alt+Left/Right.";
@@ -93,7 +97,8 @@ internal sealed class MainViewModel : ObservableObject
     public MainViewModel(
         IWindowPlatform platform,
         SettingsStore? settingsStore = null,
-        StartupRegistrationService? startupService = null)
+        StartupRegistrationService? startupService = null,
+        IHotkeyPlatform? hotkeyPlatform = null)
     {
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
         this.settingsStore = settingsStore;
@@ -105,8 +110,16 @@ internal sealed class MainViewModel : ObservableObject
             new WindowPlacementOptions(EnableAnimations: enableAnimations));
         layoutApplicationService = new LayoutApplicationService(placementService);
         foregroundSnapService = new ForegroundSnapService(this.platform, discoveryService, layoutApplicationService);
-        hotkeyService = new GlobalHotkeyService();
+        hotkeyService = new GlobalHotkeyService(hotkeyPlatform);
         hotkeyService.HotkeyPressed += OnHotkeyPressed;
+
+        if (Application.Current is not null)
+        {
+            systemThemeSubscription = ThemeManager.SubscribeSystemThemeChanges(() =>
+            {
+                Application.Current?.Dispatcher.BeginInvoke(RefreshSystemThemeIfActive);
+            });
+        }
 
         if (this.settingsStore is not null && Application.Current is not null)
         {
@@ -148,6 +161,9 @@ internal sealed class MainViewModel : ObservableObject
         DuplicateLayoutCommand = new RelayCommand(DuplicateSelectedLayout, () => !IsBusy && SelectedLayout is not null);
         EditCustomLayoutCommand = new RelayCommand(OpenEditCustomLayoutDialog, () => CanEditSelectedLayout);
         DeleteCustomLayoutCommand = new RelayCommand(ConfirmAndDeleteSelectedCustomLayout, () => CanDeleteSelectedLayout);
+        ResetHotkeysCommand = new RelayCommand(ResetHotkeysToDefaults, () => !IsBusy);
+        AcceptStartupConsentCommand = new RelayCommand(() => CompleteStartupConsent(enableStartup: true));
+        DeclineStartupConsentCommand = new RelayCommand(() => CompleteStartupConsent(enableStartup: false));
 
         selectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
         RefreshEnvironment();
@@ -174,9 +190,13 @@ internal sealed class MainViewModel : ObservableObject
     public RelayCommand DuplicateLayoutCommand { get; }
     public RelayCommand EditCustomLayoutCommand { get; }
     public RelayCommand DeleteCustomLayoutCommand { get; }
+    public RelayCommand ResetHotkeysCommand { get; }
+    public RelayCommand AcceptStartupConsentCommand { get; }
+    public RelayCommand DeclineStartupConsentCommand { get; }
 
     public bool CanEditSelectedLayout => !IsBusy && SelectedLayout is { Definition.IsBuiltIn: false };
     public bool CanDeleteSelectedLayout => CanEditSelectedLayout;
+    public bool ShowStartupConsentPrompt => !StartWithWindows && !hasCompletedStartupConsent;
 
     public AppTab ActiveTab
     {
@@ -432,10 +452,101 @@ internal sealed class MainViewModel : ObservableObject
         private set => SetProperty(ref hotkeyStatusMessage, value);
     }
 
-    public string QuickLayoutHotkeyDisplay => HotkeyDefaults.QuickLayout.FormatDisplay();
-    public string UndoHotkeyDisplay => HotkeyDefaults.Undo.FormatDisplay();
-    public string SnapLeftHotkeyDisplay => HotkeyDefaults.SnapForegroundLeft.FormatDisplay();
-    public string SnapRightHotkeyDisplay => HotkeyDefaults.SnapForegroundRight.FormatDisplay();
+    public string QuickLayoutHotkeyDisplay => configuredHotkeys[HotkeyAction.QuickLayout].FormatDisplay();
+    public string UndoHotkeyDisplay => configuredHotkeys[HotkeyAction.Undo].FormatDisplay();
+    public string SnapLeftHotkeyDisplay => configuredHotkeys[HotkeyAction.SnapForegroundLeft].FormatDisplay();
+    public string SnapRightHotkeyDisplay => configuredHotkeys[HotkeyAction.SnapForegroundRight].FormatDisplay();
+
+    public void RefreshSystemThemeIfActive()
+    {
+        if (SelectedThemeMode != AppThemeMode.System)
+            return;
+
+        ThemeManager.ApplyTheme(Application.Current, AppThemeMode.System);
+        ThemeChanged?.Invoke(this, AppThemeMode.System);
+    }
+
+    public void OnDisplayTopologyChanged()
+    {
+        dragMoveMonitorService?.NotifyDisplayTopologyChanged();
+        RefreshEnvironment();
+        SetStatus("Phát hiện thay đổi cấu hình màn hình; đã làm mới danh sách màn hình.", StatusSeverity.Info);
+    }
+
+    public HotkeyRegistrationResult UpdateHotkey(HotkeyAction action, HotkeyGesture gesture)
+    {
+        (bool isValid, string? error) = gesture.Validate();
+        if (!isValid)
+        {
+            var invalidRes = new HotkeyRegistrationResult(action, gesture, false, false, error ?? "Phím tắt không hợp lệ.");
+            HotkeyStatusMessage = invalidRes.Message;
+            SetStatus(invalidRes.Message, StatusSeverity.Warning);
+            return invalidRes;
+        }
+
+        foreach ((HotkeyAction otherAction, HotkeyGesture otherGesture) in configuredHotkeys)
+        {
+            if (otherAction != action
+                && otherGesture.BaseModifiers == gesture.BaseModifiers
+                && otherGesture.VirtualKey == gesture.VirtualKey)
+            {
+                var dupRes = new HotkeyRegistrationResult(
+                    action,
+                    gesture,
+                    false,
+                    true,
+                    $"Phím tắt {gesture.FormatDisplay()} bị trùng với thao tác {otherAction}.");
+                HotkeyStatusMessage = dupRes.Message;
+                SetStatus(dupRes.Message, StatusSeverity.Warning);
+                return dupRes;
+            }
+        }
+
+        if (hostWindowHandle != IntPtr.Zero && EnableGlobalHotkeys)
+        {
+            HotkeyRegistrationResult regResult = hotkeyService.UpdateHotkey(action, gesture);
+            if (!regResult.Succeeded)
+            {
+                HotkeyStatusMessage = regResult.Message;
+                SetStatus(regResult.Message, StatusSeverity.Warning);
+                return regResult;
+            }
+        }
+
+        configuredHotkeys[action] = gesture;
+        RaiseHotkeyDisplayProperties();
+        HotkeyStatusMessage = $"Đã cập nhật phím tắt: {gesture.FormatDisplay()}.";
+        ScheduleSettingsSave();
+        return new HotkeyRegistrationResult(action, gesture, true, false, HotkeyStatusMessage);
+    }
+
+    public void ResetHotkeysToDefaults()
+    {
+        configuredHotkeys.Clear();
+        foreach ((HotkeyAction action, HotkeyGesture gesture) in HotkeyDefaults.All)
+            configuredHotkeys[action] = gesture;
+
+        RaiseHotkeyDisplayProperties();
+        ApplyHotkeyState();
+        ScheduleSettingsSave();
+    }
+
+    private void CompleteStartupConsent(bool enableStartup)
+    {
+        hasCompletedStartupConsent = true;
+        if (enableStartup)
+            StartWithWindows = true;
+        OnPropertyChanged(nameof(ShowStartupConsentPrompt));
+        ScheduleSettingsSave();
+    }
+
+    private void RaiseHotkeyDisplayProperties()
+    {
+        OnPropertyChanged(nameof(QuickLayoutHotkeyDisplay));
+        OnPropertyChanged(nameof(UndoHotkeyDisplay));
+        OnPropertyChanged(nameof(SnapLeftHotkeyDisplay));
+        OnPropertyChanged(nameof(SnapRightHotkeyDisplay));
+    }
 
     public AppThemeMode SelectedThemeMode
     {
@@ -644,10 +755,28 @@ internal sealed class MainViewModel : ObservableObject
             AllowRestoreMaximized = s.AllowRestoreMaximized;
             CloseToTray = s.CloseToTray;
             HasShownCloseToTrayNotice = s.HasShownCloseToTrayNotice;
+            hasCompletedStartupConsent = s.HasCompletedStartupConsent;
             StartMinimizedToTray = s.StartMinimizedToTray;
             EnableAnimations = s.EnableAnimations;
             EnableGlobalHotkeys = s.EnableGlobalHotkeys;
             EnableShiftDragOverlay = s.EnableShiftDragOverlay;
+
+            configuredHotkeys.Clear();
+            foreach ((HotkeyAction action, HotkeyGesture defGesture) in HotkeyDefaults.All)
+            {
+                if (loadResult.Status != SettingsLoadStatus.FallbackToDefaults
+                    && s.Hotkeys.TryGetValue(action.ToString(), out HotkeyGestureDto? dto))
+                {
+                    HotkeyGesture candidate = dto.ToGesture();
+                    configuredHotkeys[action] = candidate.Validate().IsValid ? candidate : defGesture;
+                }
+                else
+                {
+                    configuredHotkeys[action] = defGesture;
+                }
+            }
+            RaiseHotkeyDisplayProperties();
+            OnPropertyChanged(nameof(ShowStartupConsentPrompt));
 
             if (presetWarnings.Count > 0 && string.IsNullOrWhiteSpace(loadResult.WarningMessage))
                 SetStatus($"Một số bố cục tùy chỉnh bị lỗi đã được bỏ qua ({presetWarnings.Count}).", StatusSeverity.Warning);
@@ -699,12 +828,16 @@ internal sealed class MainViewModel : ObservableObject
             AllowRestoreMaximized = AllowRestoreMaximized,
             CloseToTray = CloseToTray,
             HasShownCloseToTrayNotice = HasShownCloseToTrayNotice,
+            HasCompletedStartupConsent = hasCompletedStartupConsent,
             StartMinimizedToTray = StartMinimizedToTray,
             EnableAnimations = EnableAnimations,
             AnimationDurationMs = 150,
             EnableGlobalHotkeys = EnableGlobalHotkeys,
             EnableShiftDragOverlay = EnableShiftDragOverlay,
-            Hotkeys = AppSettings.CreateDefaultHotkeys(),
+            Hotkeys = configuredHotkeys.ToDictionary(
+                kvp => kvp.Key.ToString(),
+                kvp => HotkeyGestureDto.FromGesture(kvp.Value),
+                StringComparer.OrdinalIgnoreCase),
             PreferredLayoutByMonitor = new Dictionary<string, string>(preferredLayoutByMonitor, StringComparer.OrdinalIgnoreCase),
             CustomLayouts = Layouts
                 .Where(l => !l.Definition.IsBuiltIn)
@@ -854,6 +987,9 @@ internal sealed class MainViewModel : ObservableObject
 
     public void DisposeInteraction()
     {
+        systemThemeSubscription?.Dispose();
+        systemThemeSubscription = null;
+
         hotkeyService.HotkeyPressed -= OnHotkeyPressed;
         hotkeyService.Dispose();
 
@@ -870,13 +1006,26 @@ internal sealed class MainViewModel : ObservableObject
     public void OpenQuickLayoutPopup()
     {
         long fg = platform.GetForegroundWindowHandle();
+        RefreshEnvironment();
         RecomputeAllPreviews();
+
+        MonitorInfo? fgMonitor = fg != 0 ? platform.GetMonitorForWindow(fg) : null;
+        MonitorOptionItem? initialMonitor = fgMonitor is not null
+            ? Monitors.FirstOrDefault(m => string.Equals(m.Monitor.Id, fgMonitor.Id, StringComparison.OrdinalIgnoreCase))
+            : SelectedMonitor;
+
+        bool fgEligible = fg != 0 && WindowOptions.Any(w => w.Identity?.Handle == fg);
+
         quickLayoutWindow ??= new QuickLayoutWindow();
-        quickLayoutWindow.OpenForForeground(
+        quickLayoutWindow.OpenForSelection(
             fg,
+            Monitors,
+            initialMonitor,
             Layouts,
             SelectedLayout,
-            QuickApplyLayoutAsync,
+            WindowOptions,
+            fgEligible,
+            (monitor, layout, assignments) => QuickApplyLayoutAsync(monitor, layout, assignments),
             UndoAsync);
     }
 
@@ -894,11 +1043,11 @@ internal sealed class MainViewModel : ObservableObject
 
         IReadOnlyList<HotkeyRegistrationResult> results = hotkeyService.RegisterAll(
             hostWindowHandle.ToInt64(),
-            HotkeyDefaults.All);
+            configuredHotkeys);
 
         HotkeyRegistrationResult[] conflicts = results.Where(r => !r.Succeeded).ToArray();
         HotkeyStatusMessage = conflicts.Length == 0
-            ? "Đã kích hoạt toàn bộ phím tắt toàn cục (Ctrl+Alt+Space, Ctrl+Alt+Z, Ctrl+Alt+Left/Right)."
+            ? $"Đã kích hoạt phím tắt: {QuickLayoutHotkeyDisplay}, {UndoHotkeyDisplay}, {SnapLeftHotkeyDisplay}, {SnapRightHotkeyDisplay}."
             : $"Một số phím tắt bị xung đột: {string.Join("; ", conflicts.Select(c => c.Message))}";
     }
 
@@ -929,6 +1078,11 @@ internal sealed class MainViewModel : ObservableObject
     {
         Application.Current?.Dispatcher.BeginInvoke(() =>
         {
+            if (update.SequenceId < Volatile.Read(ref lastAppliedOverlaySequence))
+                return;
+
+            Volatile.Write(ref lastAppliedOverlaySequence, update.SequenceId);
+
             if (!update.ShowOverlay || update.Monitor is null || update.Layout is null)
             {
                 zoneOverlayWindow?.HideOverlay();
@@ -979,32 +1133,73 @@ internal sealed class MainViewModel : ObservableObject
         RaiseCommandStates();
     }
 
-    private async Task QuickApplyLayoutAsync(LayoutDefinition layout, long foregroundHandle)
+    internal async Task<LayoutApplicationResult?> QuickApplyLayoutAsync(
+        MonitorInfo targetMonitor,
+        LayoutDefinition layout,
+        IReadOnlyList<ZoneWindowAssignment> assignments)
     {
+        ArgumentNullException.ThrowIfNull(targetMonitor);
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(assignments);
+
+        SelectedMonitor = Monitors.FirstOrDefault(m =>
+            string.Equals(m.Monitor.Id, targetMonitor.Id, StringComparison.OrdinalIgnoreCase)) ?? SelectedMonitor;
         SelectedLayout = Layouts.FirstOrDefault(l => l.Id == layout.Id) ?? SelectedLayout;
-        var gaps = new GapSettings(OuterGapDip, InnerGapDip);
 
-        if (foregroundHandle != 0)
+        if (assignments.Count == 0)
         {
-            ForegroundSnapResult snap = await foregroundSnapService.SnapForegroundAsync(
-                foregroundHandle,
-                layout,
-                gaps,
-                snapRight: false,
-                AllowRestoreMaximized);
-
-            if (snap.Succeeded)
-            {
-                SetStatus($"Quick Layout ({layout.Name}): {snap.Message}", StatusSeverity.Success);
-                RefreshWindows();
-                RaiseCommandStates();
-                return;
-            }
+            SetStatus("Quick Layout: Không có cửa sổ nào được chọn; không di chuyển cửa sổ nào.", StatusSeverity.Warning);
+            return null;
         }
 
+        IsBusy = true;
+        try
+        {
+            var gaps = new GapSettings(OuterGapDip, InnerGapDip);
+            LayoutApplicationResult result = await layoutApplicationService.ApplyLayoutAsync(
+                targetMonitor,
+                layout,
+                gaps,
+                assignments,
+                allowRestoreMaximized: AllowRestoreMaximized);
+
+            if (!result.ValidationSucceeded || result.PlacementResult is null)
+            {
+                SetStatus(result.ErrorMessage ?? "Quick Layout: Không thể áp dụng bố cục.", StatusSeverity.Error);
+                return result;
+            }
+
+            int okCount = result.PlacementResult.Outcomes.Count(o =>
+                o.Status is PlacementStatus.ExactSuccess or PlacementStatus.PartialOrDegraded);
+            SetStatus(
+                okCount > 0
+                    ? $"Quick Layout ({layout.Name}): Đã sắp xếp {okCount}/{assignments.Count} cửa sổ."
+                    : "Quick Layout: Không có cửa sổ nào được đặt thành công.",
+                okCount == assignments.Count ? StatusSeverity.Success : StatusSeverity.Warning);
+            return result;
+        }
+        finally
+        {
+            IsBusy = false;
+            RefreshWindows();
+            RaiseCommandStates();
+        }
+    }
+
+    internal async Task<ForegroundSnapResult> QuickSnapForegroundAsync(LayoutDefinition layout, long foregroundHandle)
+    {
+        var gaps = new GapSettings(OuterGapDip, InnerGapDip);
+        ForegroundSnapResult snap = await foregroundSnapService.SnapForegroundAsync(
+            foregroundHandle,
+            layout,
+            gaps,
+            snapRight: false,
+            AllowRestoreMaximized);
+
+        SetStatus(snap.Message, snap.Succeeded ? StatusSeverity.Success : StatusSeverity.Warning);
         RefreshWindows();
-        AutoAssignWindows();
-        await ApplyAsync();
+        RaiseCommandStates();
+        return snap;
     }
 
     internal async Task ApplyAsync()

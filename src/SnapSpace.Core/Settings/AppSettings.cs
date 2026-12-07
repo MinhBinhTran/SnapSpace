@@ -55,6 +55,7 @@ public sealed class AppSettings
     public bool AllowRestoreMaximized { get; set; }
     public bool CloseToTray { get; set; } = true;
     public bool HasShownCloseToTrayNotice { get; set; }
+    public bool HasCompletedStartupConsent { get; set; }
     public bool StartMinimizedToTray { get; set; } = true;
     public bool EnableAnimations { get; set; } = true;
     public int AnimationDurationMs { get; set; } = 150;

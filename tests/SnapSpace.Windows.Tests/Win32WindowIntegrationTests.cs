@@ -11,6 +11,7 @@ namespace SnapSpace.Windows.Tests;
 public class Win32WindowIntegrationTests
 {
     [Fact]
+    [Trait("Category", "InteractiveDesktop")]
     public async Task PlacesAndUndoesDedicatedRealWin32WindowsWithinOnePixelVisibleTolerance()
     {
         // excludedProcessId = 0 allows inspecting our own explicitly created test windows.

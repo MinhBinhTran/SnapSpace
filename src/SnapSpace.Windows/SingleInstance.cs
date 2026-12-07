@@ -6,29 +6,38 @@ public sealed class SingleInstance : IDisposable
 {
     private Mutex? mutex;
     private EventWaitHandle? activationEvent;
-    private RegisteredWaitHandle? registeredWait;
+    private EventWaitHandle? shutdownEvent;
+    private RegisteredWaitHandle? registeredActivationWait;
+    private RegisteredWaitHandle? registeredShutdownWait;
 
-    private SingleInstance(Mutex mutex, EventWaitHandle activationEvent)
+    private SingleInstance(Mutex mutex, EventWaitHandle activationEvent, EventWaitHandle shutdownEvent)
     {
         this.mutex = mutex;
         this.activationEvent = activationEvent;
-        registeredWait = ThreadPool.RegisterWaitForSingleObject(
+        this.shutdownEvent = shutdownEvent;
+
+        registeredActivationWait = ThreadPool.RegisterWaitForSingleObject(
             activationEvent,
             OnActivationSignaled,
+            state: null,
+            millisecondsTimeOutInterval: -1,
+            executeOnlyOnce: false);
+
+        registeredShutdownWait = ThreadPool.RegisterWaitForSingleObject(
+            shutdownEvent,
+            OnShutdownSignaled,
             state: null,
             millisecondsTimeOutInterval: -1,
             executeOnlyOnce: false);
     }
 
     public event EventHandler? ActivationRequested;
+    public event EventHandler? ShutdownRequested;
 
     /// <summary>Acquire and dispose the lease on the same thread.</summary>
     public static SingleInstance? TryAcquire(string applicationId)
     {
-        using var identity = WindowsIdentity.GetCurrent();
-        var userSid = identity.User ?? throw new InvalidOperationException("The current user has no Windows SID.");
-        string mutexName = $@"Local\{applicationId}.{userSid}";
-        string eventName = $@"Local\{applicationId}.{userSid}.Activate";
+        (string mutexName, string activateName, string shutdownName) = BuildNames(applicationId);
 
         var mutex = new Mutex(false, mutexName);
         try
@@ -46,11 +55,12 @@ public sealed class SingleInstance : IDisposable
 
             if (acquired)
             {
-                var activationEvent = new EventWaitHandle(false, EventResetMode.AutoReset, eventName);
-                return new SingleInstance(mutex, activationEvent);
+                var activationEvent = new EventWaitHandle(false, EventResetMode.AutoReset, activateName);
+                var shutdownEvent = new EventWaitHandle(false, EventResetMode.AutoReset, shutdownName);
+                return new SingleInstance(mutex, activationEvent, shutdownEvent);
             }
 
-            SignalPrimaryInstance(eventName);
+            SignalEvent(activateName);
         }
         catch
         {
@@ -62,16 +72,28 @@ public sealed class SingleInstance : IDisposable
         return null;
     }
 
+    public static bool TrySignalShutdown(string applicationId)
+    {
+        (_, _, string shutdownName) = BuildNames(applicationId);
+        return SignalEvent(shutdownName);
+    }
+
     public void Dispose()
     {
         if (mutex is null)
             return;
 
-        registeredWait?.Unregister(null);
-        registeredWait = null;
+        registeredActivationWait?.Unregister(null);
+        registeredActivationWait = null;
+
+        registeredShutdownWait?.Unregister(null);
+        registeredShutdownWait = null;
 
         activationEvent?.Dispose();
         activationEvent = null;
+
+        shutdownEvent?.Dispose();
+        shutdownEvent = null;
 
         mutex.ReleaseMutex();
         mutex.Dispose();
@@ -84,16 +106,32 @@ public sealed class SingleInstance : IDisposable
             ActivationRequested?.Invoke(this, EventArgs.Empty);
     }
 
-    private static void SignalPrimaryInstance(string eventName)
+    private void OnShutdownSignaled(object? state, bool timedOut)
+    {
+        if (!timedOut)
+            ShutdownRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static (string MutexName, string ActivateName, string ShutdownName) BuildNames(string applicationId)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var userSid = identity.User ?? throw new InvalidOperationException("The current user has no Windows SID.");
+        return (
+            $@"Local\{applicationId}.{userSid}",
+            $@"Local\{applicationId}.{userSid}.Activate",
+            $@"Local\{applicationId}.{userSid}.Shutdown");
+    }
+
+    private static bool SignalEvent(string eventName)
     {
         try
         {
             using var existing = EventWaitHandle.OpenExisting(eventName);
-            existing.Set();
+            return existing.Set();
         }
         catch
         {
-            // Primary instance may be starting up or shutting down; ignore safely.
+            return false;
         }
     }
 }

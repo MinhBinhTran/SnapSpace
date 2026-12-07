@@ -32,7 +32,7 @@ internal sealed class FakeWindowState
     public int SetWindowPosCalls { get; set; }
     public int SetWindowPlacementCalls { get; set; }
     public SetWindowPosFlags LastSetWindowPosFlags { get; set; }
-    public RawWindowPlacement Placement { get; set; } = new(0, NativeConstants.SwShowNormal, -1, -1, -1, -1, 100, 100, 900, 700);
+    public RawWindowPlacement Placement { get; set; } = new(0, NativeConstants.SwShowNormal, -1, -1, -1, -1, 92, 100, 908, 708);
     public Func<PhysicalRect, FrameOffsets>? OffsetsForMonitor { get; set; }
 }
 
@@ -154,11 +154,18 @@ internal sealed class FakeWindowPlatform : IWindowPlatform
         w.IsIconic = placement.ShowCmd == NativeConstants.SwShowMinimized;
         if (!w.IsZoomed && !w.IsIconic)
         {
+            int width = placement.NormalRight - placement.NormalLeft;
+            int height = placement.NormalBottom - placement.NormalTop;
+            if (w.MinWidth.HasValue && width < w.MinWidth.Value)
+                width = w.MinWidth.Value;
+            if (w.MinHeight.HasValue && height < w.MinHeight.Value)
+                height = w.MinHeight.Value;
+
             w.NativeBounds = new PhysicalRect(
                 placement.NormalLeft,
                 placement.NormalTop,
-                placement.NormalRight,
-                placement.NormalBottom);
+                placement.NormalLeft + width,
+                placement.NormalTop + height);
         }
 
         nativeError = 0;

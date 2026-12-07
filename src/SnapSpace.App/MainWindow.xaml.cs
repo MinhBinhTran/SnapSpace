@@ -1,14 +1,19 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using SnapSpace.App.Themes;
 using SnapSpace.App.ViewModels;
+using SnapSpace.Core.Interaction;
 
 namespace SnapSpace.App;
 
 public partial class MainWindow : Window
 {
+    private const int WmSettingChange = 0x001A;
+    private const int WmDisplayChange = 0x007E;
+
     private readonly MainViewModel viewModel;
     private readonly bool smokeExitOnClose;
     private readonly Action? onHiddenToTray;
@@ -53,13 +58,19 @@ public partial class MainWindow : Window
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
         base.OnPreviewKeyDown(e);
-        if (e.Key == Key.Escape)
+        if (e.Key == Key.Escape && Keyboard.FocusedElement is not TextBox)
             viewModel.ClearStatus();
     }
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!allowExplicitClose && !smokeExitOnClose && viewModel.CloseToTray)
+        if (allowExplicitClose)
+        {
+            base.OnClosing(e);
+            return;
+        }
+
+        if (!smokeExitOnClose && viewModel.CloseToTray)
         {
             e.Cancel = true;
             Hide();
@@ -67,15 +78,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (smokeExitOnClose && !allowExplicitClose)
-        {
-            e.Cancel = true;
-            allowExplicitClose = true;
-            Dispatcher.BeginInvoke(() => viewModel.ExitApplicationCommand.Execute(null));
-            return;
-        }
-
-        base.OnClosing(e);
+        // When CloseToTray is disabled (or smokeExitOnClose is set), closing the main window exits explicitly.
+        e.Cancel = true;
+        allowExplicitClose = true;
+        Dispatcher.BeginInvoke(() => viewModel.ExitApplicationCommand.Execute(null));
     }
 
     protected override void OnClosed(EventArgs e)
@@ -89,10 +95,52 @@ public partial class MainWindow : Window
         base.OnClosed(e);
     }
 
+    private void OnHotkeyBoxKeyDown(object sender, KeyEventArgs e)
+    {
+        if (sender is not TextBox { Tag: string actionTag } || !Enum.TryParse(actionTag, out HotkeyAction action))
+            return;
+
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt
+            or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        if (key == Key.Escape)
+        {
+            Keyboard.ClearFocus();
+            return;
+        }
+
+        ModifierKeys mods = Keyboard.Modifiers;
+        HotkeyModifiers hkMods = HotkeyModifiers.None;
+        if (mods.HasFlag(ModifierKeys.Control))
+            hkMods |= HotkeyModifiers.Control;
+        if (mods.HasFlag(ModifierKeys.Alt))
+            hkMods |= HotkeyModifiers.Alt;
+        if (mods.HasFlag(ModifierKeys.Shift))
+            hkMods |= HotkeyModifiers.Shift;
+        if (mods.HasFlag(ModifierKeys.Windows))
+            hkMods |= HotkeyModifiers.Win;
+
+        uint vk = (uint)KeyInterop.VirtualKeyFromKey(key);
+        viewModel.UpdateHotkey(action, new HotkeyGesture(hkMods, vk));
+    }
+
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (viewModel.HandleWindowMessage(msg, wParam))
+        {
             handled = true;
+            return IntPtr.Zero;
+        }
+
+        if (msg == WmSettingChange)
+            viewModel.RefreshSystemThemeIfActive();
+        else if (msg == WmDisplayChange)
+            viewModel.OnDisplayTopologyChanged();
 
         return IntPtr.Zero;
     }
