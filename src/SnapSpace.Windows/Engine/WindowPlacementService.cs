@@ -22,17 +22,20 @@ public sealed class WindowPlacementService
     private readonly IWindowPlatform platform;
     private readonly WindowDiscoveryService discoveryService;
     private readonly WindowPlacementOptions options;
+    private readonly IAnimationPacer pacer;
     private readonly SemaphoreSlim operationGate = new(1, 1);
     private volatile bool animationsEnabled;
 
     public WindowPlacementService(
         IWindowPlatform platform,
         WindowDiscoveryService? discoveryService = null,
-        WindowPlacementOptions? options = null)
+        WindowPlacementOptions? options = null,
+        IAnimationPacer? pacer = null)
     {
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
         this.discoveryService = discoveryService ?? new WindowDiscoveryService(platform);
         this.options = options ?? new WindowPlacementOptions();
+        this.pacer = pacer ?? HighResolutionAnimationPacer.Instance;
         animationsEnabled = this.options.EnableAnimations;
         UndoHistory = new UndoHistory(this.options.MaxUndoDepth);
     }
@@ -41,10 +44,31 @@ public sealed class WindowPlacementService
 
     public bool CanUndo => UndoHistory.CanUndo;
 
+    public AnimationTelemetry? LastAnimationTelemetry { get; private set; }
+
     public bool AnimationsEnabled
     {
         get => animationsEnabled;
         set => animationsEnabled = value;
+    }
+
+    private sealed class PendingPlacementItem
+    {
+        public required int RequestIndex { get; init; }
+        public required WindowPlacementRequest Request { get; init; }
+        public required MonitorInfo TargetMonitor { get; init; }
+        public required WindowCandidate Candidate { get; init; }
+        public required WindowUndoSnapshot Snapshot { get; init; }
+        public bool StateModified { get; set; }
+        public PhysicalRect PreNative { get; set; }
+        public FrameOffsets InitialOffsets { get; set; }
+        public bool InitialDwmSucceeded { get; set; }
+        public PhysicalRect EffectiveTarget { get; set; }
+        public PhysicalRect NativeTarget { get; set; }
+        public bool EligibleForAnimation { get; set; }
+        public PhysicalRect LastAnimatedRect { get; set; }
+        public bool Completed { get; set; }
+        public WindowPlacementOutcome? Outcome { get; set; }
     }
 
     public async Task<BatchPlacementResult> ApplyBatchAsync(
@@ -61,35 +85,203 @@ public sealed class WindowPlacementService
         try
         {
             IReadOnlyList<MonitorInfo> monitors = platform.EnumerateMonitors();
-            var outcomes = new List<WindowPlacementOutcome>(requests.Count);
-            var undoSnapshots = new List<WindowUndoSnapshot>(requests.Count);
+            var outcomes = new WindowPlacementOutcome?[requests.Count];
+            var pending = new List<PendingPlacementItem>(requests.Count);
             bool recorded = false;
 
             try
             {
-                foreach (WindowPlacementRequest request in requests)
+                // Phase 1: Pre-flight validation, snapshot capture, and shared maximized restore.
+                var restoredPending = new List<PendingPlacementItem>();
+                for (int i = 0; i < requests.Count; i++)
                 {
+                    WindowPlacementRequest request = requests[i];
                     if (cancellationToken.IsCancellationRequested)
                     {
-                        outcomes.Add(CreateOutcome(
+                        outcomes[i] = CreateOutcome(
                             operationId,
                             request,
                             PlacementStatus.Skipped,
                             PlacementReasonCode.Cancelled,
-                            "Operation cancelled before processing this window."));
+                            "Operation cancelled before processing this window.");
                         continue;
                     }
 
-                    (WindowPlacementOutcome outcome, WindowUndoSnapshot? snapshot) =
-                        await PlaceSingleAsync(operationId, request, monitors, cancellationToken).ConfigureAwait(false);
+                    (WindowPlacementOutcome? immediateOutcome, PendingPlacementItem? item) =
+                        PrepareRequest(operationId, i, request, monitors);
+                    if (immediateOutcome is not null)
+                    {
+                        outcomes[i] = immediateOutcome;
+                        continue;
+                    }
 
-                    outcomes.Add(outcome);
-                    if (outcome.StateModified && snapshot is not null)
-                        undoSnapshots.Add(snapshot);
+                    if (item is not null)
+                    {
+                        pending.Add(item);
+                        if (item.Candidate.VisualState == WindowVisualState.Maximized)
+                            restoredPending.Add(item);
+                    }
+                }
+
+                if (restoredPending.Count > 0)
+                    await WaitForWindowsRestoredBatchAsync(restoredPending, cancellationToken).ConfigureAwait(false);
+
+                // Resolve pre-native bounds, DWM frame offsets, and native targets for all remaining windows.
+                var activeItems = new List<PendingPlacementItem>(pending.Count);
+                foreach (PendingPlacementItem item in pending)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        item.Outcome = CreateOutcome(
+                            operationId,
+                            item.Request,
+                            PlacementStatus.Skipped,
+                            PlacementReasonCode.Cancelled,
+                            "Operation cancelled.",
+                            targetMonitor: item.TargetMonitor,
+                            stateModified: item.StateModified);
+                        item.Completed = true;
+                        continue;
+                    }
+
+                    if (item.Candidate.VisualState == WindowVisualState.Maximized
+                        && !platform.VerifyWindowIdentity(item.Request.Window))
+                    {
+                        item.Outcome = CreateOutcome(
+                            operationId,
+                            item.Request,
+                            PlacementStatus.Skipped,
+                            PlacementReasonCode.InvalidIdentity,
+                            "Window closed or identity changed after restore.",
+                            targetMonitor: item.TargetMonitor,
+                            stateModified: item.StateModified);
+                        item.Completed = true;
+                        continue;
+                    }
+
+                    if (!PrepareGeometry(operationId, item))
+                    {
+                        item.Completed = true;
+                        continue;
+                    }
+
+                    activeItems.Add(item);
+                }
+
+                // Phase 2: Synchronized adaptive high-refresh-rate animation.
+                List<PendingPlacementItem> animatable = activeItems
+                    .Where(item => item.EligibleForAnimation)
+                    .ToList();
+
+                if (animatable.Count > 0 && !cancellationToken.IsCancellationRequested)
+                {
+                    await AnimateBatchAsync(animatable, cancellationToken).ConfigureAwait(false);
+                }
+
+                // Phase 3: Exact final placement, shared settle readback, and DPI correction.
+                var placedItems = new List<PendingPlacementItem>(activeItems.Count);
+                foreach (PendingPlacementItem item in activeItems)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        item.Outcome = CreateOutcome(
+                            operationId,
+                            item.Request,
+                            PlacementStatus.Skipped,
+                            PlacementReasonCode.Cancelled,
+                            "Operation cancelled before final placement.",
+                            targetMonitor: item.TargetMonitor,
+                            stateModified: item.StateModified);
+                        item.Completed = true;
+                        continue;
+                    }
+
+                    if (!IsWindowIdentityIntact(item.Request.Window))
+                    {
+                        item.Outcome = CreateOutcome(
+                            operationId,
+                            item.Request,
+                            PlacementStatus.Skipped,
+                            PlacementReasonCode.InvalidIdentity,
+                            "Window closed or identity changed before placement.",
+                            targetMonitor: item.TargetMonitor,
+                            stateModified: item.StateModified);
+                        item.Completed = true;
+                        continue;
+                    }
+
+                    if (!platform.TrySetWindowPos(item.Request.Window.Handle, item.NativeTarget, PlacementFlags, out int setPosError))
+                    {
+                        if (!item.StateModified
+                            && platform.TryGetWindowBounds(item.Request.Window.Handle, out PhysicalRect checkNative, out _, out _, out _)
+                            && checkNative != item.PreNative)
+                        {
+                            item.StateModified = true;
+                        }
+
+                        PlacementReasonCode reason = setPosError == NativeConstants.ErrorAccessDenied
+                            ? PlacementReasonCode.AccessDenied
+                            : PlacementReasonCode.NativeError;
+                        item.Outcome = CreateOutcome(
+                            operationId,
+                            item.Request,
+                            PlacementStatus.Failed,
+                            reason,
+                            "SetWindowPos failed.",
+                            targetMonitor: item.TargetMonitor,
+                            stateModified: item.StateModified,
+                            nativeErrorCode: setPosError);
+                        item.Completed = true;
+                        continue;
+                    }
+
+                    item.StateModified = true;
+                    placedItems.Add(item);
+                }
+
+                if (placedItems.Count > 0)
+                {
+                    await VerifyAndCorrectPlacedBatchAsync(operationId, placedItems, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                foreach (PendingPlacementItem item in pending)
+                {
+                    outcomes[item.RequestIndex] = item.Outcome ?? CreateOutcome(
+                        operationId,
+                        item.Request,
+                        PlacementStatus.Failed,
+                        PlacementReasonCode.NativeError,
+                        "Placement did not produce an outcome.",
+                        targetMonitor: item.TargetMonitor,
+                        stateModified: item.StateModified);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                for (int i = 0; i < requests.Count; i++)
+                {
+                    if (outcomes[i] is not null)
+                        continue;
+
+                    PendingPlacementItem? matched = pending.FirstOrDefault(p => p.RequestIndex == i);
+                    outcomes[i] = matched?.Outcome ?? CreateOutcome(
+                        operationId,
+                        requests[i],
+                        PlacementStatus.Skipped,
+                        PlacementReasonCode.Cancelled,
+                        "Operation cancelled.",
+                        targetMonitor: matched?.TargetMonitor,
+                        stateModified: matched?.StateModified ?? false);
                 }
             }
             finally
             {
+                var undoSnapshots = pending
+                    .Where(p => p.StateModified)
+                    .Select(p => p.Snapshot)
+                    .ToList();
+
                 if (undoSnapshots.Count > 0)
                 {
                     UndoHistory.Push(new UndoTransaction(operationId, DateTimeOffset.UtcNow, undoSnapshots));
@@ -97,7 +289,15 @@ public sealed class WindowPlacementService
                 }
             }
 
-            return new BatchPlacementResult(operationId, outcomes, recorded);
+            return new BatchPlacementResult(
+                operationId,
+                outcomes.Select((o, idx) => o ?? CreateOutcome(
+                    operationId,
+                    requests[idx],
+                    PlacementStatus.Skipped,
+                    PlacementReasonCode.Cancelled,
+                    "Operation cancelled.")).ToArray(),
+                recorded);
         }
         finally
         {
@@ -160,11 +360,11 @@ public sealed class WindowPlacementService
         }
     }
 
-    private async Task<(WindowPlacementOutcome Outcome, WindowUndoSnapshot? Snapshot)> PlaceSingleAsync(
+    private (WindowPlacementOutcome? ImmediateOutcome, PendingPlacementItem? Item) PrepareRequest(
         Guid operationId,
+        int index,
         WindowPlacementRequest request,
-        IReadOnlyList<MonitorInfo> monitors,
-        CancellationToken cancellationToken)
+        IReadOnlyList<MonitorInfo> monitors)
     {
         if (!request.TargetVisibleBounds.IsValid)
         {
@@ -272,252 +472,451 @@ public sealed class WindowPlacementService
             candidate.VisualState);
 
         bool stateModified = false;
-
-        try
+        if (candidate.VisualState == WindowVisualState.Maximized)
         {
-            if (candidate.VisualState == WindowVisualState.Maximized)
-            {
-                if (!platform.TryRestoreWindow(request.Window.Handle, out int restoreError))
-                {
-                    return (CreateOutcome(
-                        operationId,
-                        request,
-                        PlacementStatus.Failed,
-                        PlacementReasonCode.NativeError,
-                        "Failed to restore maximized window before placement.",
-                        targetMonitor: targetMonitor,
-                        nativeErrorCode: restoreError), null);
-                }
-
-                stateModified = true;
-                await WaitForWindowRestoredAsync(request.Window.Handle, cancellationToken).ConfigureAwait(false);
-
-                if (!IsWindowIdentityIntact(request.Window))
-                {
-                    return (CreateOutcome(
-                        operationId,
-                        request,
-                        PlacementStatus.Skipped,
-                        PlacementReasonCode.InvalidIdentity,
-                        "Window closed or identity changed after restore.",
-                        targetMonitor: targetMonitor,
-                        stateModified: stateModified), snapshot);
-                }
-            }
-
-            if (!platform.TryGetWindowBounds(
-                    request.Window.Handle,
-                    out PhysicalRect preNative,
-                    out PhysicalRect? preVisible,
-                    out bool dwmSucceeded,
-                    out int boundsError))
+            if (!platform.TryRestoreWindow(request.Window.Handle, out int restoreError))
             {
                 return (CreateOutcome(
                     operationId,
                     request,
                     PlacementStatus.Failed,
                     PlacementReasonCode.NativeError,
-                    "Failed to read current window bounds.",
+                    "Failed to restore maximized window before placement.",
                     targetMonitor: targetMonitor,
-                    stateModified: stateModified,
-                    nativeErrorCode: boundsError), stateModified ? snapshot : null);
-            }
-
-            FrameOffsets initialOffsets = dwmSucceeded && preVisible is PhysicalRect vis && vis.IsValid
-                ? FrameOffsets.FromBounds(preNative, vis)
-                : FrameOffsets.Zero;
-
-            PhysicalRect effectiveTarget = request.TargetVisibleBounds;
-            if (!candidate.IsResizable && request.AllowMoveNonResizable)
-            {
-                int width = Math.Min(preVisible?.Width ?? preNative.Width, request.TargetVisibleBounds.Width);
-                int height = Math.Min(preVisible?.Height ?? preNative.Height, request.TargetVisibleBounds.Height);
-                if (!PhysicalRect.TryFromLocationAndSize(
-                        request.TargetVisibleBounds.Left,
-                        request.TargetVisibleBounds.Top,
-                        width,
-                        height,
-                        out effectiveTarget))
-                {
-                    return (CreateOutcome(
-                        operationId,
-                        request,
-                        PlacementStatus.Failed,
-                        PlacementReasonCode.InvalidGeometry,
-                        "Could not compute valid non-resizable target bounds.",
-                        targetMonitor: targetMonitor,
-                        stateModified: stateModified), stateModified ? snapshot : null);
-                }
-            }
-
-            if (!initialOffsets.TryToNativeTarget(effectiveTarget, out PhysicalRect nativeTarget))
-            {
-                return (CreateOutcome(
-                    operationId,
-                    request,
-                    PlacementStatus.Failed,
-                    PlacementReasonCode.InvalidGeometry,
-                    "Compensated native target rectangle overflowed or became invalid.",
-                    targetMonitor: targetMonitor,
-                    stateModified: stateModified), stateModified ? snapshot : null);
-            }
-
-            if (animationsEnabled
-                && platform.IsSystemAnimationEnabled()
-                && candidate.IsResizable
-                && candidate.VisualState == WindowVisualState.Normal
-                && string.Equals(current.MonitorId, targetMonitor.Id, StringComparison.OrdinalIgnoreCase)
-                && preNative.IsValid
-                && preNative != nativeTarget)
-            {
-                bool movedDuringAnimation = await AnimateTransitionAsync(
-                    request.Window,
-                    preNative,
-                    nativeTarget,
-                    cancellationToken).ConfigureAwait(false);
-                stateModified |= movedDuringAnimation;
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return (CreateOutcome(
-                        operationId,
-                        request,
-                        PlacementStatus.Skipped,
-                        PlacementReasonCode.Cancelled,
-                        "Operation cancelled during transition.",
-                        targetMonitor: targetMonitor,
-                        stateModified: stateModified), stateModified ? snapshot : null);
-                }
-            }
-
-            if (!IsWindowIdentityIntact(request.Window))
-            {
-                return (CreateOutcome(
-                    operationId,
-                    request,
-                    PlacementStatus.Skipped,
-                    PlacementReasonCode.InvalidIdentity,
-                    "Window closed or identity changed before placement.",
-                    targetMonitor: targetMonitor,
-                    stateModified: stateModified), stateModified ? snapshot : null);
-            }
-
-            if (!platform.TrySetWindowPos(request.Window.Handle, nativeTarget, PlacementFlags, out int setPosError))
-            {
-                if (!stateModified
-                    && platform.TryGetWindowBounds(request.Window.Handle, out PhysicalRect checkNative, out _, out _, out _)
-                    && checkNative != preNative)
-                {
-                    stateModified = true;
-                }
-
-                PlacementReasonCode reason = setPosError == NativeConstants.ErrorAccessDenied
-                    ? PlacementReasonCode.AccessDenied
-                    : PlacementReasonCode.NativeError;
-                return (CreateOutcome(
-                    operationId,
-                    request,
-                    PlacementStatus.Failed,
-                    reason,
-                    "SetWindowPos failed.",
-                    targetMonitor: targetMonitor,
-                    stateModified: stateModified,
-                    nativeErrorCode: setPosError), stateModified ? snapshot : null);
+                    nativeErrorCode: restoreError), null);
             }
 
             stateModified = true;
-            (PhysicalRect actualNative, PhysicalRect? actualVisible, bool postDwmOk) =
-                await ReadSettledBoundsAsync(request.Window.Handle, cancellationToken).ConfigureAwait(false);
+        }
 
-            bool appliedDpiCorrection = false;
-            if (postDwmOk && actualVisible is PhysicalRect settledVisible && settledVisible.IsValid)
+        return (null, new PendingPlacementItem
+        {
+            RequestIndex = index,
+            Request = request,
+            TargetMonitor = targetMonitor,
+            Candidate = candidate,
+            Snapshot = snapshot,
+            StateModified = stateModified
+        });
+    }
+
+    private bool PrepareGeometry(Guid operationId, PendingPlacementItem item)
+    {
+        if (!platform.TryGetWindowBounds(
+                item.Request.Window.Handle,
+                out PhysicalRect preNative,
+                out PhysicalRect? preVisible,
+                out bool dwmSucceeded,
+                out int boundsError))
+        {
+            item.Outcome = CreateOutcome(
+                operationId,
+                item.Request,
+                PlacementStatus.Failed,
+                PlacementReasonCode.NativeError,
+                "Failed to read current window bounds.",
+                targetMonitor: item.TargetMonitor,
+                stateModified: item.StateModified,
+                nativeErrorCode: boundsError);
+            return false;
+        }
+
+        FrameOffsets initialOffsets = dwmSucceeded && preVisible is PhysicalRect vis && vis.IsValid
+            ? FrameOffsets.FromBounds(preNative, vis)
+            : FrameOffsets.Zero;
+
+        PhysicalRect effectiveTarget = item.Request.TargetVisibleBounds;
+        if (!item.Candidate.IsResizable && item.Request.AllowMoveNonResizable)
+        {
+            int width = Math.Min(preVisible?.Width ?? preNative.Width, item.Request.TargetVisibleBounds.Width);
+            int height = Math.Min(preVisible?.Height ?? preNative.Height, item.Request.TargetVisibleBounds.Height);
+            if (!PhysicalRect.TryFromLocationAndSize(
+                    item.Request.TargetVisibleBounds.Left,
+                    item.Request.TargetVisibleBounds.Top,
+                    width,
+                    height,
+                    out effectiveTarget))
             {
-                FrameOffsets updatedOffsets = FrameOffsets.FromBounds(actualNative, settledVisible);
-                int currentDeviation = effectiveTarget.MaxEdgeDeviation(settledVisible);
+                item.Outcome = CreateOutcome(
+                    operationId,
+                    item.Request,
+                    PlacementStatus.Failed,
+                    PlacementReasonCode.InvalidGeometry,
+                    "Could not compute valid non-resizable target bounds.",
+                    targetMonitor: item.TargetMonitor,
+                    stateModified: item.StateModified);
+                return false;
+            }
+        }
 
-                if (updatedOffsets != initialOffsets
-                    && currentDeviation > options.MaxVisibleDeviationPx
-                    && updatedOffsets.TryToNativeTarget(effectiveTarget, out PhysicalRect correctedNative)
-                    && IsWindowIdentityIntact(request.Window))
+        if (!initialOffsets.TryToNativeTarget(effectiveTarget, out PhysicalRect nativeTarget))
+        {
+            item.Outcome = CreateOutcome(
+                operationId,
+                item.Request,
+                PlacementStatus.Failed,
+                PlacementReasonCode.InvalidGeometry,
+                "Compensated native target rectangle overflowed or became invalid.",
+                targetMonitor: item.TargetMonitor,
+                stateModified: item.StateModified);
+            return false;
+        }
+
+        item.PreNative = preNative;
+        item.InitialOffsets = initialOffsets;
+        item.InitialDwmSucceeded = dwmSucceeded;
+        item.EffectiveTarget = effectiveTarget;
+        item.NativeTarget = nativeTarget;
+        item.LastAnimatedRect = preNative;
+
+        item.EligibleForAnimation = animationsEnabled
+            && platform.IsSystemAnimationEnabled()
+            && item.Candidate.IsResizable
+            && item.Candidate.VisualState == WindowVisualState.Normal
+            && string.Equals(item.Snapshot.MonitorId, item.TargetMonitor.Id, StringComparison.OrdinalIgnoreCase)
+            && preNative.IsValid
+            && preNative != nativeTarget;
+
+        return true;
+    }
+
+    private async Task AnimateBatchAsync(
+        List<PendingPlacementItem> items,
+        CancellationToken cancellationToken)
+    {
+        int totalMs = Math.Clamp(options.AnimationDurationMs, 120, 180);
+        double detectedHz = ResolveEffectiveRefreshRateHz(items);
+        double baseIntervalMs = 1000.0 / detectedHz;
+        double effectiveIntervalMs = baseIntervalMs;
+
+        long startTs = pacer.GetTimestamp();
+        double nextDeadlineMs = 0.0;
+
+        int appliedFrames = 0;
+        int skippedOverdue = 0;
+        int cadenceStepDowns = 0;
+        bool fellBackToDirect = false;
+        int consecutiveSlowFrames = 0;
+        var frameIntervals = new List<double>(32);
+        long? prevFrameTs = null;
+
+        var frameUpdates = new List<(long Handle, PhysicalRect NativeRect, SetWindowPosFlags Flags)>(items.Count);
+        var frameItems = new List<PendingPlacementItem>(items.Count);
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            double elapsedMs = pacer.GetElapsedMs(startTs);
+            if (elapsedMs >= totalMs)
+                break;
+
+            // Skip overdue deadlines instead of queueing catch-up frames.
+            if (elapsedMs > nextDeadlineMs + effectiveIntervalMs)
+            {
+                int missed = (int)Math.Floor((elapsedMs - nextDeadlineMs) / effectiveIntervalMs);
+                if (missed > 0)
                 {
-                    if (platform.TrySetWindowPos(request.Window.Handle, correctedNative, PlacementFlags, out _))
-                    {
-                        appliedDpiCorrection = true;
-                        (actualNative, actualVisible, postDwmOk) =
-                            await ReadSettledBoundsAsync(request.Window.Handle, cancellationToken).ConfigureAwait(false);
-                    }
+                    skippedOverdue += missed;
+                    nextDeadlineMs += missed * effectiveIntervalMs;
                 }
             }
 
-            if (!dwmSucceeded || !postDwmOk || actualVisible is null || !actualVisible.Value.IsValid)
+            double t = Math.Clamp(elapsedMs / totalMs, 0.0, 1.0);
+            if (t >= 0.995)
+                break;
+
+            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
+
+            frameUpdates.Clear();
+            frameItems.Clear();
+
+            foreach (PendingPlacementItem item in items)
             {
-                return (CreateOutcome(
+                if (!platform.VerifyWindowIdentity(item.Request.Window))
+                    continue;
+
+                PhysicalRect startRect = item.PreNative;
+                PhysicalRect endRect = item.NativeTarget;
+
+                int left = startRect.Left + (int)Math.Round((endRect.Left - startRect.Left) * eased);
+                int top = startRect.Top + (int)Math.Round((endRect.Top - startRect.Top) * eased);
+                int right = startRect.Right + (int)Math.Round((endRect.Right - startRect.Right) * eased);
+                int bottom = startRect.Bottom + (int)Math.Round((endRect.Bottom - startRect.Bottom) * eased);
+
+                if (PhysicalRect.TryFromLocationAndSize(left, top, right - left, bottom - top, out PhysicalRect frameRect)
+                    && frameRect != item.LastAnimatedRect
+                    && frameRect != endRect)
+                {
+                    frameUpdates.Add((item.Request.Window.Handle, frameRect, PlacementFlags));
+                    frameItems.Add(item);
+                }
+            }
+
+            if (frameUpdates.Count > 0)
+            {
+                long callStartTs = pacer.GetTimestamp();
+                bool batchOk = platform.TrySetWindowPosBatch(frameUpdates, out _);
+                double callDurationMs = pacer.GetElapsedMs(callStartTs);
+
+                if (batchOk)
+                {
+                    for (int i = 0; i < frameItems.Count; i++)
+                    {
+                        frameItems[i].LastAnimatedRect = frameUpdates[i].NativeRect;
+                        frameItems[i].StateModified = true;
+                    }
+                }
+                else
+                {
+                    // Fall back to individual updates so one failing window does not break siblings.
+                    for (int i = 0; i < frameItems.Count; i++)
+                    {
+                        if (platform.TrySetWindowPos(frameItems[i].Request.Window.Handle, frameUpdates[i].NativeRect, PlacementFlags, out _))
+                        {
+                            frameItems[i].LastAnimatedRect = frameUpdates[i].NativeRect;
+                            frameItems[i].StateModified = true;
+                        }
+                    }
+                }
+
+                long frameDoneTs = pacer.GetTimestamp();
+                if (prevFrameTs is long prev)
+                    frameIntervals.Add(pacer.GetElapsedMs(prev));
+                prevFrameTs = frameDoneTs;
+                appliedFrames++;
+
+                // Adaptive fallback if external windows cannot keep up with monitor refresh rate.
+                if (callDurationMs > Math.Max(45.0, totalMs * 0.35))
+                {
+                    fellBackToDirect = true;
+                    break;
+                }
+
+                if (callDurationMs > effectiveIntervalMs * 1.25)
+                {
+                    consecutiveSlowFrames++;
+                    if (consecutiveSlowFrames >= 2 && effectiveIntervalMs < 33.3)
+                    {
+                        effectiveIntervalMs = Math.Min(33.3, effectiveIntervalMs * 2.0);
+                        cadenceStepDowns++;
+                        consecutiveSlowFrames = 0;
+                    }
+                }
+                else
+                {
+                    consecutiveSlowFrames = 0;
+                }
+            }
+
+            nextDeadlineMs += effectiveIntervalMs;
+            double waitMs = Math.Min(nextDeadlineMs, totalMs) - pacer.GetElapsedMs(startTs);
+            if (waitMs > 0.5)
+            {
+                try
+                {
+                    await pacer.WaitAsync(waitMs, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+
+        LastAnimationTelemetry = new AnimationTelemetry(
+            detectedHz,
+            Math.Round(baseIntervalMs, 3),
+            Math.Round(effectiveIntervalMs, 3),
+            appliedFrames,
+            skippedOverdue,
+            cadenceStepDowns,
+            fellBackToDirect,
+            Math.Round(pacer.GetElapsedMs(startTs), 2),
+            frameIntervals);
+    }
+
+    private static double ResolveEffectiveRefreshRateHz(IReadOnlyList<PendingPlacementItem> items)
+    {
+        double bestHz = 0.0;
+        foreach (PendingPlacementItem item in items)
+        {
+            double hz = item.TargetMonitor.RefreshRateHz;
+            if (double.IsFinite(hz) && hz >= 24.0 && hz <= 480.0)
+                bestHz = bestHz <= 0.0 ? hz : Math.Max(bestHz, hz);
+        }
+
+        return bestHz > 0.0 ? Math.Clamp(bestHz, 30.0, 240.0) : 60.0;
+    }
+
+    private async Task VerifyAndCorrectPlacedBatchAsync(
+        Guid operationId,
+        List<PendingPlacementItem> placedItems,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<long, (PhysicalRect NativeBounds, PhysicalRect? VisibleBounds, bool DwmSucceeded)> settled =
+            await ReadSettledBoundsBatchAsync(placedItems.Select(p => p.Request.Window.Handle).ToArray(), cancellationToken)
+                .ConfigureAwait(false);
+
+        var correctedItems = new List<PendingPlacementItem>();
+        foreach (PendingPlacementItem item in placedItems)
+        {
+            if (!settled.TryGetValue(item.Request.Window.Handle, out var bounds))
+                continue;
+
+            if (bounds.DwmSucceeded && bounds.VisibleBounds is PhysicalRect settledVisible && settledVisible.IsValid)
+            {
+                FrameOffsets updatedOffsets = FrameOffsets.FromBounds(bounds.NativeBounds, settledVisible);
+                int currentDeviation = item.EffectiveTarget.MaxEdgeDeviation(settledVisible);
+
+                if (updatedOffsets != item.InitialOffsets
+                    && currentDeviation > options.MaxVisibleDeviationPx
+                    && updatedOffsets.TryToNativeTarget(item.EffectiveTarget, out PhysicalRect correctedNative)
+                    && IsWindowIdentityIntact(item.Request.Window)
+                    && platform.TrySetWindowPos(item.Request.Window.Handle, correctedNative, PlacementFlags, out _))
+                {
+                    correctedItems.Add(item);
+                }
+            }
+        }
+
+        Dictionary<long, (PhysicalRect NativeBounds, PhysicalRect? VisibleBounds, bool DwmSucceeded)>? reSettled = null;
+        if (correctedItems.Count > 0)
+        {
+            reSettled = await ReadSettledBoundsBatchAsync(
+                correctedItems.Select(p => p.Request.Window.Handle).ToArray(),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (PendingPlacementItem item in placedItems)
+        {
+            bool appliedDpiCorrection = correctedItems.Contains(item);
+            var finalBounds = appliedDpiCorrection && reSettled is not null
+                && reSettled.TryGetValue(item.Request.Window.Handle, out var afterCorr)
+                ? afterCorr
+                : settled.GetValueOrDefault(item.Request.Window.Handle);
+
+            if (!item.InitialDwmSucceeded || !finalBounds.DwmSucceeded || finalBounds.VisibleBounds is null || !finalBounds.VisibleBounds.Value.IsValid)
+            {
+                item.Outcome = CreateOutcome(
                     operationId,
-                    request,
+                    item.Request,
                     PlacementStatus.PartialOrDegraded,
                     PlacementReasonCode.DwmUnavailable,
                     "Placement executed without verified DWM extended frame bounds.",
-                    actualVisibleBounds: actualVisible,
-                    actualNativeBounds: actualNative,
-                    targetMonitor: targetMonitor,
+                    actualVisibleBounds: finalBounds.VisibleBounds,
+                    actualNativeBounds: finalBounds.NativeBounds,
+                    targetMonitor: item.TargetMonitor,
                     stateModified: true,
-                    appliedDpiCorrection: appliedDpiCorrection), snapshot);
+                    appliedDpiCorrection: appliedDpiCorrection);
+                item.Completed = true;
+                continue;
             }
 
-            int deviation = effectiveTarget.MaxEdgeDeviation(actualVisible.Value);
-            if (deviation <= options.MaxVisibleDeviationPx && candidate.IsResizable)
+            int deviation = item.EffectiveTarget.MaxEdgeDeviation(finalBounds.VisibleBounds.Value);
+            if (deviation <= options.MaxVisibleDeviationPx && item.Candidate.IsResizable)
             {
-                return (CreateOutcome(
+                item.Outcome = CreateOutcome(
                     operationId,
-                    request,
+                    item.Request,
                     PlacementStatus.ExactSuccess,
                     PlacementReasonCode.None,
                     "Window placed within visible-edge tolerance.",
-                    actualVisibleBounds: actualVisible.Value,
-                    actualNativeBounds: actualNative,
+                    actualVisibleBounds: finalBounds.VisibleBounds.Value,
+                    actualNativeBounds: finalBounds.NativeBounds,
                     maxEdgeDeviationPx: deviation,
-                    targetMonitor: targetMonitor,
+                    targetMonitor: item.TargetMonitor,
                     stateModified: true,
-                    appliedDpiCorrection: appliedDpiCorrection), snapshot);
+                    appliedDpiCorrection: appliedDpiCorrection);
+            }
+            else
+            {
+                item.Outcome = CreateOutcome(
+                    operationId,
+                    item.Request,
+                    PlacementStatus.PartialOrDegraded,
+                    PlacementReasonCode.SizeConstraint,
+                    item.Candidate.IsResizable
+                        ? $"Actual visible bounds deviated by {deviation}px (window size or position constraint)."
+                        : "Non-resizable window moved without resizing.",
+                    actualVisibleBounds: finalBounds.VisibleBounds.Value,
+                    actualNativeBounds: finalBounds.NativeBounds,
+                    maxEdgeDeviationPx: deviation,
+                    targetMonitor: item.TargetMonitor,
+                    stateModified: true,
+                    appliedDpiCorrection: appliedDpiCorrection);
             }
 
-            return (CreateOutcome(
-                operationId,
-                request,
-                PlacementStatus.PartialOrDegraded,
-                PlacementReasonCode.SizeConstraint,
-                candidate.IsResizable
-                    ? $"Actual visible bounds deviated by {deviation}px (window size or position constraint)."
-                    : "Non-resizable window moved without resizing.",
-                actualVisibleBounds: actualVisible.Value,
-                actualNativeBounds: actualNative,
-                maxEdgeDeviationPx: deviation,
-                targetMonitor: targetMonitor,
-                stateModified: true,
-                appliedDpiCorrection: appliedDpiCorrection), snapshot);
+            item.Completed = true;
         }
-        catch (OperationCanceledException)
+    }
+
+    private async Task WaitForWindowsRestoredBatchAsync(
+        List<PendingPlacementItem> items,
+        CancellationToken cancellationToken)
+    {
+        if (options.SettleDelayMs <= 0)
+            return;
+
+        int elapsed = 0;
+        while (elapsed < options.RestoreTimeoutMs)
         {
-            return (CreateOutcome(
-                operationId,
-                request,
-                PlacementStatus.Skipped,
-                PlacementReasonCode.Cancelled,
-                "Operation cancelled.",
-                targetMonitor: targetMonitor,
-                stateModified: stateModified), stateModified ? snapshot : null);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            bool anyStillZoomed = false;
+            foreach (PendingPlacementItem item in items)
+            {
+                RawWindowRecord? state = platform.InspectWindow(item.Request.Window.Handle);
+                if (state is not null && state.IsZoomed)
+                {
+                    anyStillZoomed = true;
+                    break;
+                }
+            }
+
+            if (!anyStillZoomed)
+                return;
+
+            int step = Math.Min(options.SettleDelayMs, options.RestoreTimeoutMs - elapsed);
+            await Task.Delay(step, cancellationToken).ConfigureAwait(false);
+            elapsed += step;
         }
-        catch (Exception ex)
+    }
+
+    private async Task<Dictionary<long, (PhysicalRect NativeBounds, PhysicalRect? VisibleBounds, bool DwmSucceeded)>> ReadSettledBoundsBatchAsync(
+        IReadOnlyList<long> handles,
+        CancellationToken cancellationToken)
+    {
+        var results = new Dictionary<long, (PhysicalRect NativeBounds, PhysicalRect? VisibleBounds, bool DwmSucceeded)>(handles.Count);
+        var pending = new HashSet<long>(handles);
+
+        int checks = Math.Max(1, options.MaxSettleChecks);
+        for (int i = 0; i < checks && pending.Count > 0; i++)
         {
-            return (CreateOutcome(
-                operationId,
-                request,
-                PlacementStatus.Failed,
-                PlacementReasonCode.NativeError,
-                $"Unexpected placement error: {ex.Message}",
-                targetMonitor: targetMonitor,
-                stateModified: stateModified), stateModified ? snapshot : null);
+            if (options.SettleDelayMs > 0)
+                await Task.Delay(options.SettleDelayMs, cancellationToken).ConfigureAwait(false);
+
+            foreach (long handle in pending.ToArray())
+            {
+                if (!platform.TryGetWindowBounds(handle, out PhysicalRect native, out PhysicalRect? visible, out bool dwmOk, out _))
+                {
+                    pending.Remove(handle);
+                    continue;
+                }
+
+                if (i > 0
+                    && results.TryGetValue(handle, out var prev)
+                    && native == prev.NativeBounds
+                    && visible == prev.VisibleBounds
+                    && dwmOk == prev.DwmSucceeded)
+                {
+                    pending.Remove(handle);
+                    continue;
+                }
+
+                results[handle] = (native, visible, dwmOk);
+            }
         }
+
+        return results;
     }
 
     private async Task<(UndoWindowOutcome Outcome, bool ShouldRetainSnapshot)> RestoreSnapshotAsync(
@@ -666,11 +1065,8 @@ public sealed class WindowPlacementService
             null), false);
     }
 
-    private bool IsWindowIdentityIntact(WindowIdentity expected)
-    {
-        RawWindowRecord? current = platform.InspectWindow(expected.Handle);
-        return current is not null && current.IsValidHandle && current.Identity.Matches(expected);
-    }
+    private bool IsWindowIdentityIntact(WindowIdentity expected) =>
+        platform.VerifyWindowIdentity(expected);
 
     private MonitorInfo? ResolveTargetMonitor(WindowPlacementRequest request, IReadOnlyList<MonitorInfo> monitors)
     {
@@ -681,25 +1077,6 @@ public sealed class WindowPlacementService
         }
 
         return platform.GetMonitorForRect(request.TargetVisibleBounds);
-    }
-
-    private async Task WaitForWindowRestoredAsync(long handle, CancellationToken cancellationToken)
-    {
-        if (options.SettleDelayMs <= 0)
-            return;
-
-        int elapsed = 0;
-        while (elapsed < options.RestoreTimeoutMs)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            RawWindowRecord? state = platform.InspectWindow(handle);
-            if (state is null || !state.IsZoomed)
-                return;
-
-            int step = Math.Min(options.SettleDelayMs, options.RestoreTimeoutMs - elapsed);
-            await Task.Delay(step, cancellationToken).ConfigureAwait(false);
-            elapsed += step;
-        }
     }
 
     private async Task<(PhysicalRect NativeBounds, PhysicalRect? VisibleBounds, bool DwmSucceeded)> ReadSettledBoundsAsync(
@@ -728,54 +1105,6 @@ public sealed class WindowPlacementService
         }
 
         return (lastNative, lastVisible, lastDwm);
-    }
-
-    private async Task<bool> AnimateTransitionAsync(
-        WindowIdentity expectedWindow,
-        PhysicalRect startRect,
-        PhysicalRect endRect,
-        CancellationToken cancellationToken)
-    {
-        const int steps = 6;
-        int totalMs = Math.Clamp(options.AnimationDurationMs, 120, 180);
-        int stepDelayMs = Math.Max(12, totalMs / steps);
-        long startTick = Environment.TickCount64;
-        bool anyMoved = false;
-
-        for (int i = 1; i < steps; i++)
-        {
-            if (cancellationToken.IsCancellationRequested || Environment.TickCount64 - startTick >= totalMs)
-                return anyMoved;
-
-            if (!IsWindowIdentityIntact(expectedWindow))
-                return anyMoved;
-
-            double t = (double)i / steps;
-            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
-
-            int left = startRect.Left + (int)Math.Round((endRect.Left - startRect.Left) * eased);
-            int top = startRect.Top + (int)Math.Round((endRect.Top - startRect.Top) * eased);
-            int right = startRect.Right + (int)Math.Round((endRect.Right - startRect.Right) * eased);
-            int bottom = startRect.Bottom + (int)Math.Round((endRect.Bottom - startRect.Bottom) * eased);
-
-            if (PhysicalRect.TryFromLocationAndSize(left, top, right - left, bottom - top, out PhysicalRect frameRect))
-            {
-                if (!platform.TrySetWindowPos(expectedWindow.Handle, frameRect, PlacementFlags, out _))
-                    return anyMoved;
-                anyMoved = true;
-            }
-
-            try
-            {
-                await Task.Delay(stepDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return anyMoved;
-            }
-        }
-
-        return anyMoved;
     }
 
     private static PlacementReasonCode MapSkipReason(WindowSkipReason reason) =>

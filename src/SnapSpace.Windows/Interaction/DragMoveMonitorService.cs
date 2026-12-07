@@ -59,6 +59,9 @@ public sealed class DragMoveMonitorService : IDisposable
     private long sequenceCounter;
     private bool isStarted;
     private bool disposed;
+    private (bool ShowOverlay, string? MonitorId, string? LayoutId, int? HoveredZoneIndex)? lastEmittedOverlay;
+    private IReadOnlyList<MonitorInfo>? cachedSessionMonitors;
+    private readonly Dictionary<(string MonitorId, string LayoutId, int OuterGap, int InnerGap), ComputedLayout> cachedSessionLayouts = new();
 
     public DragMoveMonitorService(
         IWindowPlatform platform,
@@ -158,6 +161,9 @@ public sealed class DragMoveMonitorService : IDisposable
                 generation++;
                 stateMachine.OnTopologyChanged();
                 StopDragTimerLocked();
+                cachedSessionMonitors = null;
+                cachedSessionLayouts.Clear();
+                lastEmittedOverlay = null;
                 hideUpdate = CreateHideUpdateLocked();
             }
         }
@@ -201,6 +207,9 @@ public sealed class DragMoveMonitorService : IDisposable
 
             generation++;
             activeGen = generation;
+            cachedSessionMonitors = null;
+            cachedSessionLayouts.Clear();
+            lastEmittedOverlay = null;
             stateMachine.Start(candidate.Identity, raw.NativeBounds, startMonitor?.Dpi);
             StartDragTimerLocked(activeGen);
         }
@@ -222,6 +231,7 @@ public sealed class DragMoveMonitorService : IDisposable
             activeWindow = stateMachine.ActiveWindow;
             generation++;
             StopDragTimerLocked();
+            lastEmittedOverlay = null;
 
             (int cursorX, int cursorY, PhysicalRect currentNative, bool shiftDown, bool escDown, MonitorInfo? cursorMonitor, ComputedLayout? monitorLayout, DpiScale? windowDpi) =
                 SampleCurrentDragState(activeWindow.Handle);
@@ -236,6 +246,8 @@ public sealed class DragMoveMonitorService : IDisposable
                 monitorLayout,
                 windowDpi);
 
+            cachedSessionMonitors = null;
+            cachedSessionLayouts.Clear();
             hideUpdate = CreateHideUpdateLocked();
         }
 
@@ -246,7 +258,7 @@ public sealed class DragMoveMonitorService : IDisposable
             && endResult.TargetMonitor is MonitorInfo targetMonitor
             && endResult.TargetZone is LayoutZone targetZone)
         {
-            _ = ApplyDropSafelyAsync(targetWindow, targetMonitor, targetZone);
+            _ = Task.Run(() => ApplyDropSafelyAsync(targetWindow, targetMonitor, targetZone));
         }
     }
 
@@ -285,6 +297,9 @@ public sealed class DragMoveMonitorService : IDisposable
         generation++;
         StopDragTimerLocked();
         stateMachine.Reset();
+        cachedSessionMonitors = null;
+        cachedSessionLayouts.Clear();
+        lastEmittedOverlay = null;
 
         if (moveSizeStartHook != IntPtr.Zero)
         {
@@ -339,7 +354,7 @@ public sealed class DragMoveMonitorService : IDisposable
     private void StartDragTimerLocked(long expectedGen)
     {
         StopDragTimerLocked();
-        dragPollTimer = new Timer(_ => RunTick(expectedGen), null, 25, 25);
+        dragPollTimer = new Timer(_ => RunTick(expectedGen), null, 16, 16);
     }
 
     private void StopDragTimerLocked()
@@ -382,6 +397,17 @@ public sealed class DragMoveMonitorService : IDisposable
             if (tick.Cancelled)
                 StopDragTimerLocked();
 
+            var overlayKey = (
+                tick.ShowOverlay,
+                tick.OverlayMonitor?.Id,
+                tick.OverlayLayout?.LayoutId,
+                tick.HoveredZoneIndex);
+
+            if (lastEmittedOverlay == overlayKey)
+                return;
+
+            lastEmittedOverlay = overlayKey;
+
             update = new DragOverlayUpdate(
                 ++sequenceCounter,
                 tick.ShowOverlay,
@@ -421,20 +447,34 @@ public sealed class DragMoveMonitorService : IDisposable
         {
             int cx = cursorX;
             int cy = cursorY;
-            cursorMonitor = platform.EnumerateMonitors()
+            IReadOnlyList<MonitorInfo> monitors;
+            lock (stateLock)
+                monitors = cachedSessionMonitors ??= platform.EnumerateMonitors();
+
+            cursorMonitor = monitors
                 .FirstOrDefault(m => m.MonitorBounds.Left <= cx && cx < m.MonitorBounds.Right
                                   && m.MonitorBounds.Top <= cy && cy < m.MonitorBounds.Bottom);
 
             if (cursorMonitor is not null)
             {
                 (LayoutDefinition layoutDef, GapSettings gaps) = settingsProvider();
-                LayoutComputationResult computed = LayoutEngine.Compute(
-                    layoutDef,
-                    gaps,
-                    cursorMonitor.WorkArea,
-                    cursorMonitor.Dpi);
-                if (computed.IsSuccess)
-                    monitorLayout = computed.Layout;
+                var cacheKey = (cursorMonitor.Id, layoutDef.Id, gaps.OuterGapDip, gaps.InnerGapDip);
+                lock (stateLock)
+                {
+                    if (!cachedSessionLayouts.TryGetValue(cacheKey, out monitorLayout))
+                    {
+                        LayoutComputationResult computed = LayoutEngine.Compute(
+                            layoutDef,
+                            gaps,
+                            cursorMonitor.WorkArea,
+                            cursorMonitor.Dpi);
+                        if (computed.IsSuccess && computed.Layout is not null)
+                        {
+                            monitorLayout = computed.Layout;
+                            cachedSessionLayouts[cacheKey] = monitorLayout;
+                        }
+                    }
+                }
             }
         }
 

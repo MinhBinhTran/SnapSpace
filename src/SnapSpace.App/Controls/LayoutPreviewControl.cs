@@ -7,11 +7,17 @@ namespace SnapSpace.App.Controls;
 
 public sealed class LayoutPreviewControl : FrameworkElement
 {
+    private static readonly Typeface CachedTypeface = new(
+        new FontFamily("Segoe UI"),
+        FontStyles.Normal,
+        FontWeights.SemiBold,
+        FontStretches.Normal);
+
     public static readonly DependencyProperty LayoutProperty = DependencyProperty.Register(
         nameof(Layout),
         typeof(ComputedLayout),
         typeof(LayoutPreviewControl),
-        new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender | FrameworkPropertyMetadataOptions.AffectsMeasure));
+        new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender, OnLayoutChanged));
 
     public static readonly DependencyProperty ZoneLabelsProperty = DependencyProperty.Register(
         nameof(ZoneLabels),
@@ -47,13 +53,13 @@ public sealed class LayoutPreviewControl : FrameworkElement
         nameof(ZoneBorderBrush),
         typeof(Brush),
         typeof(LayoutPreviewControl),
-        new FrameworkPropertyMetadata(Brushes.Gray, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(Brushes.Gray, FrameworkPropertyMetadataOptions.AffectsRender, OnBorderBrushChanged));
 
     public static readonly DependencyProperty AccentBrushProperty = DependencyProperty.Register(
         nameof(AccentBrush),
         typeof(Brush),
         typeof(LayoutPreviewControl),
-        new FrameworkPropertyMetadata(Brushes.CornflowerBlue, FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(Brushes.CornflowerBlue, FrameworkPropertyMetadataOptions.AffectsRender, OnAccentBrushChanged));
 
     public static readonly DependencyProperty TextBrushProperty = DependencyProperty.Register(
         nameof(TextBrush),
@@ -66,6 +72,11 @@ public sealed class LayoutPreviewControl : FrameworkElement
         typeof(Brush),
         typeof(LayoutPreviewControl),
         new FrameworkPropertyMetadata(Brushes.Black, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    private Pen? cachedBorderPen;
+    private Brush? cachedBorderPenBrush;
+    private Pen? cachedAccentPen;
+    private Brush? cachedAccentPenBrush;
 
     public ComputedLayout? Layout
     {
@@ -127,11 +138,73 @@ public sealed class LayoutPreviewControl : FrameworkElement
         set => SetValue(SurfaceBrushProperty, value);
     }
 
+    private static void OnLayoutChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not LayoutPreviewControl ctrl)
+            return;
+
+        double oldAspect = GetAspect(e.OldValue as ComputedLayout);
+        double newAspect = GetAspect(e.NewValue as ComputedLayout);
+        if (Math.Abs(oldAspect - newAspect) > 0.001)
+            ctrl.InvalidateMeasure();
+    }
+
+    private static double GetAspect(ComputedLayout? layout) =>
+        layout is not null && layout.WorkArea.IsValid
+            ? (double)layout.WorkArea.Width / layout.WorkArea.Height
+            : 16.0 / 9.0;
+
+    private static void OnBorderBrushChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is LayoutPreviewControl ctrl)
+        {
+            ctrl.cachedBorderPen = null;
+            ctrl.cachedBorderPenBrush = null;
+        }
+    }
+
+    private static void OnAccentBrushChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is LayoutPreviewControl ctrl)
+        {
+            ctrl.cachedAccentPen = null;
+            ctrl.cachedAccentPenBrush = null;
+        }
+    }
+
+    private Pen GetBorderPen()
+    {
+        Brush brush = ZoneBorderBrush;
+        if (cachedBorderPen is null || !ReferenceEquals(cachedBorderPenBrush, brush))
+        {
+            var pen = new Pen(brush, 1);
+            if (brush.IsFrozen)
+                pen.Freeze();
+            cachedBorderPen = pen;
+            cachedBorderPenBrush = brush;
+        }
+
+        return cachedBorderPen;
+    }
+
+    private Pen GetAccentPen()
+    {
+        Brush brush = AccentBrush;
+        if (cachedAccentPen is null || !ReferenceEquals(cachedAccentPenBrush, brush))
+        {
+            var pen = new Pen(brush, 1.5);
+            if (brush.IsFrozen)
+                pen.Freeze();
+            cachedAccentPen = pen;
+            cachedAccentPenBrush = brush;
+        }
+
+        return cachedAccentPen;
+    }
+
     protected override Size MeasureOverride(Size availableSize)
     {
-        double aspect = 16.0 / 9.0;
-        if (Layout is ComputedLayout layout && layout.WorkArea.IsValid)
-            aspect = (double)layout.WorkArea.Width / layout.WorkArea.Height;
+        double aspect = GetAspect(Layout);
 
         double maxW = double.IsInfinity(availableSize.Width) ? 420 : Math.Max(60, availableSize.Width);
         double maxH = double.IsInfinity(availableSize.Height) ? maxW / aspect : Math.Max(40, availableSize.Height);
@@ -158,17 +231,15 @@ public sealed class LayoutPreviewControl : FrameworkElement
 
         double corner = ShowLabels ? 10 : 5;
         var containerRect = new Rect(0.5, 0.5, Math.Max(1, w - 1), Math.Max(1, h - 1));
-        var containerPen = new Pen(ZoneBorderBrush, 1);
-        drawingContext.DrawRoundedRectangle(SurfaceBrush, containerPen, containerRect, corner, corner);
+        Pen normalPen = GetBorderPen();
+        drawingContext.DrawRoundedRectangle(SurfaceBrush, normalPen, containerRect, corner, corner);
 
         ComputedLayout? layout = Layout;
         if (layout is null)
             return;
 
-        double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        var typeface = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
-        var normalPen = new Pen(ZoneBorderBrush, 1);
-        var activePen = new Pen(AccentBrush, 1.5);
+        Pen activePen = GetAccentPen();
+        double dpiScale = ShowLabels ? VisualTreeHelper.GetDpi(this).PixelsPerDip : 1.0;
 
         foreach (LayoutZone zone in layout.Zones)
         {
@@ -200,7 +271,7 @@ public sealed class LayoutPreviewControl : FrameworkElement
                 text,
                 CultureInfo.CurrentUICulture,
                 FlowDirection.LeftToRight,
-                typeface,
+                CachedTypeface,
                 12,
                 TextBrush,
                 dpiScale)

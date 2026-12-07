@@ -193,6 +193,9 @@ public class S09StabilizationTests
         input.CursorY = 400;
         service.HandleMoveSizeEnd(id.Handle);
         Assert.False(updates.Last().ShowOverlay);
+        Assert.True(SpinWait.SpinUntil(
+            () => state.SetWindowPosCalls >= 1 && state.Offsets.ToVisibleFromNative(state.NativeBounds).Left == 1714,
+            TimeSpan.FromSeconds(1)));
         Assert.True(state.SetWindowPosCalls >= 1);
         Assert.Equal(1714, state.Offsets.ToVisibleFromNative(state.NativeBounds).Left);
     }

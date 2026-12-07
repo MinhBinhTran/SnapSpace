@@ -58,4 +58,25 @@ public interface IWindowPlatform
     long GetForegroundWindowHandle();
 
     bool IsSystemAnimationEnabled();
+
+    bool VerifyWindowIdentity(WindowIdentity expected)
+    {
+        RawWindowRecord? current = InspectWindow(expected.Handle);
+        return current is not null && current.IsValidHandle && current.Identity.Matches(expected);
+    }
+
+    bool TrySetWindowPosBatch(
+        IReadOnlyList<(long Handle, PhysicalRect NativeRect, SetWindowPosFlags Flags)> updates,
+        out int nativeError)
+    {
+        nativeError = 0;
+        foreach ((long handle, PhysicalRect nativeRect, SetWindowPosFlags flags) in updates)
+        {
+            if (!TrySetWindowPos(handle, nativeRect, flags, out nativeError))
+                return false;
+        }
+        return true;
+    }
+
+    void InvalidateMonitorCache() { }
 }
