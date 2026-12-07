@@ -1,0 +1,501 @@
+using System.Runtime.InteropServices;
+using SnapSpace.Core.Geometry;
+using SnapSpace.Core.Windows;
+
+namespace SnapSpace.Windows.Native;
+
+public sealed class Win32WindowPlatform : IWindowPlatform
+{
+    private readonly uint excludedProcessId;
+    private readonly bool isCurrentProcessElevated;
+
+    public Win32WindowPlatform(uint? excludedProcessId = null)
+    {
+        if (IntPtr.Size != 8)
+            throw new PlatformNotSupportedException("SnapSpace requires a 64-bit process.");
+
+        // Ensure PerMonitorV2 if the host process did not declare it in a manifest (e.g., test runner).
+        _ = NativeMethods.SetProcessDpiAwarenessContext(new IntPtr(-4));
+
+        this.excludedProcessId = excludedProcessId ?? (uint)Environment.ProcessId;
+        isCurrentProcessElevated = QueryCurrentProcessElevation();
+    }
+
+    public uint CurrentProcessId => excludedProcessId;
+
+    public IReadOnlyList<MonitorInfo> EnumerateMonitors()
+    {
+        var monitors = new List<MonitorInfo>();
+        NativeMethods.EnumDisplayMonitors(
+            IntPtr.Zero,
+            IntPtr.Zero,
+            (IntPtr hMonitor, IntPtr _, ref RECT _, IntPtr _) =>
+            {
+                MonitorInfo? info = ReadMonitorInfo(hMonitor);
+                if (info is not null)
+                    monitors.Add(info);
+                return true;
+            },
+            IntPtr.Zero);
+
+        return monitors;
+    }
+
+    public MonitorInfo? GetMonitorForWindow(long handle)
+    {
+        if (handle == 0)
+            return null;
+
+        IntPtr hMonitor = NativeMethods.MonitorFromWindow(new IntPtr(handle), NativeConstants.MonitorDefaultToNull);
+        return hMonitor == IntPtr.Zero ? null : ReadMonitorInfo(hMonitor);
+    }
+
+    public MonitorInfo? GetMonitorForRect(PhysicalRect rect)
+    {
+        if (!rect.IsValid)
+            return null;
+
+        var native = new RECT
+        {
+            Left = rect.Left,
+            Top = rect.Top,
+            Right = rect.Right,
+            Bottom = rect.Bottom
+        };
+
+        IntPtr hMonitor = NativeMethods.MonitorFromRect(ref native, NativeConstants.MonitorDefaultToNull);
+        return hMonitor == IntPtr.Zero ? null : ReadMonitorInfo(hMonitor);
+    }
+
+    public IReadOnlyList<RawWindowRecord> EnumerateTopLevelWindows()
+    {
+        var handles = new List<IntPtr>();
+        NativeMethods.EnumWindows(
+            (hWnd, _) =>
+            {
+                handles.Add(hWnd);
+                return true;
+            },
+            IntPtr.Zero);
+
+        IntPtr shellWindow = NativeMethods.GetShellWindow();
+        IntPtr desktopWindow = NativeMethods.GetDesktopWindow();
+        var records = new List<RawWindowRecord>(handles.Count);
+
+        for (int i = 0; i < handles.Count; i++)
+        {
+            RawWindowRecord? record = InspectWindowInternal(handles[i], i, shellWindow, desktopWindow);
+            if (record is not null)
+                records.Add(record);
+        }
+
+        return records;
+    }
+
+    public RawWindowRecord? InspectWindow(long handle)
+    {
+        if (handle == 0)
+            return null;
+
+        var hWnd = new IntPtr(handle);
+        if (!NativeMethods.IsWindow(hWnd))
+            return null;
+
+        return InspectWindowInternal(hWnd, 0, NativeMethods.GetShellWindow(), NativeMethods.GetDesktopWindow());
+    }
+
+    public bool IsWindowAlive(long handle, int timeoutMs)
+    {
+        if (handle == 0)
+            return false;
+
+        var hWnd = new IntPtr(handle);
+        if (!NativeMethods.IsWindow(hWnd))
+            return false;
+
+        uint timeout = (uint)Math.Clamp(timeoutMs, 10, 5000);
+        IntPtr result = NativeMethods.SendMessageTimeoutW(
+            hWnd,
+            NativeConstants.WmNull,
+            UIntPtr.Zero,
+            IntPtr.Zero,
+            NativeConstants.SmtoAbortIfHung | NativeConstants.SmtoBlock,
+            timeout,
+            out _);
+
+        return result != IntPtr.Zero;
+    }
+
+    public bool TryGetWindowPlacement(long handle, out RawWindowPlacement placement, out int nativeError)
+    {
+        if (handle == 0)
+        {
+            placement = default;
+            nativeError = 0;
+            return false;
+        }
+
+        var native = new WINDOWPLACEMENT
+        {
+            Length = (uint)Marshal.SizeOf<WINDOWPLACEMENT>()
+        };
+
+        if (!NativeMethods.GetWindowPlacement(new IntPtr(handle), ref native))
+        {
+            placement = default;
+            nativeError = Marshal.GetLastWin32Error();
+            return false;
+        }
+
+        placement = new RawWindowPlacement(
+            native.Flags,
+            native.ShowCmd,
+            native.MinPosition.X,
+            native.MinPosition.Y,
+            native.MaxPosition.X,
+            native.MaxPosition.Y,
+            native.NormalPosition.Left,
+            native.NormalPosition.Top,
+            native.NormalPosition.Right,
+            native.NormalPosition.Bottom);
+        nativeError = 0;
+        return true;
+    }
+
+    public bool TrySetWindowPlacement(long handle, in RawWindowPlacement placement, out int nativeError)
+    {
+        if (handle == 0)
+        {
+            nativeError = 0;
+            return false;
+        }
+
+        var hWnd = new IntPtr(handle);
+        uint showCmd = placement.ShowCmd;
+        if (showCmd == NativeConstants.SwShowNormal
+            && NativeMethods.IsWindowVisible(hWnd)
+            && !NativeMethods.IsIconic(hWnd))
+        {
+            showCmd = NativeConstants.SwShowNoActivate;
+        }
+
+        var native = new WINDOWPLACEMENT
+        {
+            Length = (uint)Marshal.SizeOf<WINDOWPLACEMENT>(),
+            Flags = placement.Flags,
+            ShowCmd = showCmd,
+            MinPosition = new POINT { X = placement.MinX, Y = placement.MinY },
+            MaxPosition = new POINT { X = placement.MaxX, Y = placement.MaxY },
+            NormalPosition = new RECT
+            {
+                Left = placement.NormalLeft,
+                Top = placement.NormalTop,
+                Right = placement.NormalRight,
+                Bottom = placement.NormalBottom
+            }
+        };
+
+        if (!NativeMethods.SetWindowPlacement(hWnd, ref native))
+        {
+            nativeError = Marshal.GetLastWin32Error();
+            return false;
+        }
+
+        nativeError = 0;
+        return true;
+    }
+
+    public bool TrySetWindowPos(long handle, PhysicalRect nativeRect, SetWindowPosFlags flags, out int nativeError)
+    {
+        if (handle == 0 || !nativeRect.IsValid)
+        {
+            nativeError = 0;
+            return false;
+        }
+
+        bool ok = NativeMethods.SetWindowPos(
+            new IntPtr(handle),
+            IntPtr.Zero,
+            nativeRect.Left,
+            nativeRect.Top,
+            nativeRect.Width,
+            nativeRect.Height,
+            (uint)flags);
+
+        nativeError = ok ? 0 : Marshal.GetLastWin32Error();
+        return ok;
+    }
+
+    public bool TryRestoreWindow(long handle, out int nativeError)
+    {
+        if (handle == 0)
+        {
+            nativeError = 0;
+            return false;
+        }
+
+        bool ok = NativeMethods.ShowWindowAsync(new IntPtr(handle), (int)NativeConstants.SwRestore);
+        nativeError = ok ? 0 : Marshal.GetLastWin32Error();
+        return ok;
+    }
+
+    public bool TryGetWindowBounds(
+        long handle,
+        out PhysicalRect nativeRect,
+        out PhysicalRect? visibleRect,
+        out bool dwmSucceeded,
+        out int nativeError)
+    {
+        if (handle == 0)
+        {
+            nativeRect = default;
+            visibleRect = null;
+            dwmSucceeded = false;
+            nativeError = 0;
+            return false;
+        }
+
+        var hWnd = new IntPtr(handle);
+        if (!NativeMethods.GetWindowRect(hWnd, out RECT rawNative))
+        {
+            nativeRect = default;
+            visibleRect = null;
+            dwmSucceeded = false;
+            nativeError = Marshal.GetLastWin32Error();
+            return false;
+        }
+
+        nativeRect = ToPhysicalRect(rawNative);
+        int hr = NativeMethods.DwmGetWindowAttribute(
+            hWnd,
+            NativeConstants.DwmwaExtendedFrameBounds,
+            out RECT rawVisible,
+            Marshal.SizeOf<RECT>());
+
+        if (hr == 0)
+        {
+            visibleRect = ToPhysicalRect(rawVisible);
+            dwmSucceeded = true;
+            nativeError = 0;
+        }
+        else
+        {
+            visibleRect = null;
+            dwmSucceeded = false;
+            nativeError = hr;
+        }
+
+        return true;
+    }
+
+    public long GetForegroundWindowHandle() => NativeMethods.GetForegroundWindow().ToInt64();
+
+    private RawWindowRecord? InspectWindowInternal(IntPtr hWnd, int zOrder, IntPtr shellWindow, IntPtr desktopWindow)
+    {
+        bool isValidHandle = NativeMethods.IsWindow(hWnd);
+        if (!isValidHandle)
+            return null;
+
+        uint threadId = NativeMethods.GetWindowThreadProcessId(hWnd, out uint processId);
+        (long? creationTime, bool isElevatedOrInaccessible) = QueryProcessIdentityAndAccess(processId);
+        var identity = new WindowIdentity(hWnd.ToInt64(), processId, threadId, creationTime);
+
+        string title = ReadWindowText(hWnd);
+        string className = ReadClassName(hWnd);
+        bool isVisible = NativeMethods.IsWindowVisible(hWnd);
+        bool isIconic = NativeMethods.IsIconic(hWnd);
+        bool isZoomed = NativeMethods.IsZoomed(hWnd);
+        bool isCloaked = ReadIsCloaked(hWnd);
+        long style = NativeMethods.GetWindowLongPtrW(hWnd, NativeConstants.GwlStyle).ToInt64();
+        long exStyle = NativeMethods.GetWindowLongPtrW(hWnd, NativeConstants.GwlExStyle).ToInt64();
+        long ownerHandle = NativeMethods.GetWindow(hWnd, NativeConstants.GwOwner).ToInt64();
+        bool isShellOrDesktop =
+            hWnd == shellWindow
+            || hWnd == desktopWindow
+            || string.Equals(className, "Progman", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(className, "WorkerW", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(className, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase);
+
+        TryGetWindowBounds(
+            identity.Handle,
+            out PhysicalRect nativeBounds,
+            out PhysicalRect? visibleBounds,
+            out bool dwmSucceeded,
+            out _);
+
+        MonitorInfo? monitor = GetMonitorForWindow(identity.Handle);
+        string monitorId = monitor?.Id ?? string.Empty;
+
+        return new RawWindowRecord(
+            identity,
+            title,
+            className,
+            isValidHandle,
+            isVisible,
+            isIconic,
+            isZoomed,
+            isCloaked,
+            style,
+            exStyle,
+            ownerHandle,
+            isShellOrDesktop,
+            nativeBounds,
+            visibleBounds,
+            dwmSucceeded,
+            isElevatedOrInaccessible,
+            monitorId,
+            monitor?.MonitorBounds,
+            zOrder);
+    }
+
+    private (long? CreationTimeUtcFileTime, bool IsElevatedOrInaccessible) QueryProcessIdentityAndAccess(uint processId)
+    {
+        if (processId == 0)
+            return (null, false);
+
+        if (processId == (uint)Environment.ProcessId)
+        {
+            using var currentProcess = System.Diagnostics.Process.GetCurrentProcess();
+            return (currentProcess.StartTime.ToUniversalTime().ToFileTimeUtc(), false);
+        }
+
+        IntPtr hProcess = NativeMethods.OpenProcess(NativeConstants.ProcessQueryLimitedInformation, false, processId);
+        if (hProcess == IntPtr.Zero)
+        {
+            int error = Marshal.GetLastWin32Error();
+            return (null, error == NativeConstants.ErrorAccessDenied);
+        }
+
+        try
+        {
+            long? creationTime = null;
+            if (NativeMethods.GetProcessTimes(hProcess, out FILETIME created, out _, out _, out _))
+                creationTime = created.ToInt64();
+
+            bool inaccessible = false;
+            if (!isCurrentProcessElevated)
+            {
+                if (NativeMethods.OpenProcessToken(hProcess, NativeConstants.TokenQuery, out IntPtr hToken))
+                {
+                    try
+                    {
+                        if (NativeMethods.GetTokenInformation(
+                                hToken,
+                                NativeConstants.TokenElevation,
+                                out int elevated,
+                                sizeof(int),
+                                out _))
+                        {
+                            inaccessible = elevated != 0;
+                        }
+                    }
+                    finally
+                    {
+                        NativeMethods.CloseHandle(hToken);
+                    }
+                }
+                else if (Marshal.GetLastWin32Error() == NativeConstants.ErrorAccessDenied)
+                {
+                    inaccessible = true;
+                }
+            }
+
+            return (creationTime, inaccessible);
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(hProcess);
+        }
+    }
+
+    private static bool QueryCurrentProcessElevation()
+    {
+        if (!NativeMethods.OpenProcessToken(NativeMethods.GetCurrentProcess(), NativeConstants.TokenQuery, out IntPtr hToken))
+            return false;
+
+        try
+        {
+            return NativeMethods.GetTokenInformation(
+                       hToken,
+                       NativeConstants.TokenElevation,
+                       out int elevated,
+                       sizeof(int),
+                       out _)
+                   && elevated != 0;
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(hToken);
+        }
+    }
+
+    private static unsafe MonitorInfo? ReadMonitorInfo(IntPtr hMonitor)
+    {
+        var mi = new MONITORINFOEXW
+        {
+            Size = (uint)Marshal.SizeOf<MONITORINFOEXW>()
+        };
+
+        if (!NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
+            return null;
+
+        string deviceName = new string(mi.DeviceName).TrimEnd('\0');
+        PhysicalRect monitorBounds = ToPhysicalRect(mi.Monitor);
+        PhysicalRect workArea = ToPhysicalRect(mi.Work);
+        bool isPrimary = (mi.Flags & NativeConstants.MonitorInfoFlagPrimary) != 0;
+
+        DpiScale dpi = DpiScale.Standard;
+        if (NativeMethods.GetDpiForMonitor(hMonitor, NativeConstants.MdtEffectiveDpi, out uint dpiX, out uint dpiY) == 0
+            && dpiX > 0
+            && dpiY > 0)
+        {
+            dpi = new DpiScale((int)dpiX, (int)dpiY);
+        }
+        else
+        {
+            uint systemDpi = NativeMethods.GetDpiForSystem();
+            if (systemDpi > 0)
+                dpi = new DpiScale((int)systemDpi, (int)systemDpi);
+        }
+
+        string id = string.IsNullOrWhiteSpace(deviceName)
+            ? $"MON:{monitorBounds.Left},{monitorBounds.Top},{monitorBounds.Width}x{monitorBounds.Height}"
+            : deviceName;
+
+        return new MonitorInfo(id, deviceName, isPrimary, monitorBounds, workArea, dpi);
+    }
+
+    private static unsafe string ReadWindowText(IntPtr hWnd)
+    {
+        int length = NativeMethods.GetWindowTextLengthW(hWnd);
+        if (length <= 0)
+            return string.Empty;
+
+        int bufferSize = Math.Min(length + 1, 512);
+        char* buffer = stackalloc char[bufferSize];
+        int copied = NativeMethods.GetWindowTextW(hWnd, buffer, bufferSize);
+        return copied > 0 ? new string(buffer, 0, copied) : string.Empty;
+    }
+
+    private static unsafe string ReadClassName(IntPtr hWnd)
+    {
+        const int bufferSize = 256;
+        char* buffer = stackalloc char[bufferSize];
+        int copied = NativeMethods.GetClassNameW(hWnd, buffer, bufferSize);
+        return copied > 0 ? new string(buffer, 0, copied) : string.Empty;
+    }
+
+    private static bool ReadIsCloaked(IntPtr hWnd)
+    {
+        int hr = NativeMethods.DwmGetWindowAttribute(
+            hWnd,
+            NativeConstants.DwmwaCloaked,
+            out int cloaked,
+            sizeof(int));
+        return hr == 0 && cloaked != 0;
+    }
+
+    private static PhysicalRect ToPhysicalRect(in RECT rect) =>
+        new(rect.Left, rect.Top, rect.Right, rect.Bottom);
+}

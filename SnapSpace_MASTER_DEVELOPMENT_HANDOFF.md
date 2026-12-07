@@ -6,6 +6,8 @@
 **Audience:** Incoming developer and AI coding agent (Antigravity/Codex or equivalent)  
 **Language:** English source code and identifiers; Vietnamese UI, handoffs and user instructions.
 
+> **Cập nhật ủy quyền tự chủ (S02–S08):** Chủ dự án (`MinhBinhTran`) đã phê duyệt phát triển tự chủ từ **S02 đến S08** (bao gồm thiết kế kỹ thuật, triển khai, kiểm thử, commit, push nhánh tính năng, mở Pull Request và merge các thay đổi đã kiểm chứng). Không còn yêu cầu chờ phê duyệt bắt buộc của chủ dự án giữa từng gate hoặc từng phiên; quy định này thay thế các yêu cầu dừng chờ duyệt mâu thuẫn ở các mục §0, §2, §7, §9 và §12 của tài liệu này. Toàn bộ yêu cầu chức năng, kiến trúc, tiêu chuẩn chất lượng, kiểm thử, tiêu chí nghiệm thu, quy tắc bảo vệ `CODEOWNERS`/quyền repository, cấm `force push`/xóa `main`, và điều kiện dừng xin ý kiến khi gặp điểm nghẽn chưa giải quyết được, thay đổi yêu cầu/kiến trúc lớn hoặc hạng mục nghiệm thu thủ công không thể tự thực hiện vẫn được giữ nguyên.
+
 > Đây là tài liệu bàn giao tổng thể, có thể sử dụng độc lập để phát triển từ nền tảng S01 đến bản phát hành v1.0. Không phải báo cáo xác nhận các tính năng S02–S08 đã được thực hiện. Các quyết định ghi là **đề xuất** phải được xác minh/chấp thuận khi thiết kế Gate A, không được tự coi là yêu cầu đã nghiệm thu. Không tự động ghi đè các thay đổi mới hơn đã được owner phê duyệt.
 
 ## 0. START HERE — Hướng dẫn cho developer và agent

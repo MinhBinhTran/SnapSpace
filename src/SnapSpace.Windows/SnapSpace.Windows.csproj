@@ -3,7 +3,11 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SnapSpace.Windows.Tests" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../SnapSpace.Core/SnapSpace.Core.csproj" />
   </ItemGroup>
