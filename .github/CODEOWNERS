@@ -1,1 +1,8 @@
+# Default repository owner
 * @MinhBinhTran
+
+# Protect CODEOWNERS
+/.github/CODEOWNERS @MinhBinhTran
+
+# Protect GitHub configuration
+/.github/ @MinhBinhTran
