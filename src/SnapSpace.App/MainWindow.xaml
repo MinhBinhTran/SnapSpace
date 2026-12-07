@@ -314,21 +314,58 @@
                                       Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10"
                                       AutomationProperties.Name="Bật Shift kéo để hiện vùng thả" />
                             <TextBlock Text="{Binding HotkeyStatusMessage}" FontSize="12"
-                                       Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,8" />
-                            <WrapPanel Orientation="Horizontal">
-                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
-                                    <TextBlock FontSize="12"><Run Text="Quick Layout: " /><Run Text="{Binding QuickLayoutHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
-                                </Border>
-                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
-                                    <TextBlock FontSize="12"><Run Text="Hoàn tác: " /><Run Text="{Binding UndoHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
-                                </Border>
-                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
-                                    <TextBlock FontSize="12"><Run Text="Vùng trái: " /><Run Text="{Binding SnapLeftHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
-                                </Border>
-                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
-                                    <TextBlock FontSize="12"><Run Text="Vùng phải: " /><Run Text="{Binding SnapRightHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
-                                </Border>
-                            </WrapPanel>
+                                       Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="10" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="8" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <StackPanel Grid.Row="0" Grid.Column="0">
+                                    <TextBlock Text="Quick Layout (nhấn tổ hợp phím)" FontSize="11.5" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,3" />
+                                    <TextBox Text="{Binding QuickLayoutHotkeyDisplay, Mode=OneWay}" IsReadOnly="True"
+                                             Tag="QuickLayout" PreviewKeyDown="OnHotkeyBoxKeyDown" Padding="8,5"
+                                             Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                             AutomationProperties.Name="Phím tắt Quick Layout" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Row="0" Grid.Column="2">
+                                    <TextBlock Text="Hoàn tác (nhấn tổ hợp phím)" FontSize="11.5" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,3" />
+                                    <TextBox Text="{Binding UndoHotkeyDisplay, Mode=OneWay}" IsReadOnly="True"
+                                             Tag="Undo" PreviewKeyDown="OnHotkeyBoxKeyDown" Padding="8,5"
+                                             Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                             AutomationProperties.Name="Phím tắt Hoàn tác" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Row="2" Grid.Column="0">
+                                    <TextBlock Text="Đưa cửa sổ vùng trái" FontSize="11.5" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,3" />
+                                    <TextBox Text="{Binding SnapLeftHotkeyDisplay, Mode=OneWay}" IsReadOnly="True"
+                                             Tag="SnapForegroundLeft" PreviewKeyDown="OnHotkeyBoxKeyDown" Padding="8,5"
+                                             Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                             AutomationProperties.Name="Phím tắt đưa cửa sổ vào vùng trái" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Row="2" Grid.Column="2">
+                                    <TextBlock Text="Đưa cửa sổ vùng phải" FontSize="11.5" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,3" />
+                                    <TextBox Text="{Binding SnapRightHotkeyDisplay, Mode=OneWay}" IsReadOnly="True"
+                                             Tag="SnapForegroundRight" PreviewKeyDown="OnHotkeyBoxKeyDown" Padding="8,5"
+                                             Background="{DynamicResource SurfaceBrush}" Foreground="{DynamicResource TextBrush}"
+                                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                             AutomationProperties.Name="Phím tắt đưa cửa sổ vào vùng phải" />
+                                </StackPanel>
+                            </Grid>
+                            <Button Content="Đặt lại phím tắt mặc định" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding ResetHotkeysCommand}" HorizontalAlignment="Left"
+                                    AutomationProperties.Name="Đặt lại toàn bộ phím tắt mặc định" />
                         </StackPanel>
                     </Border>
 
@@ -345,6 +382,20 @@
                                       IsChecked="{Binding StartWithWindows, Mode=TwoWay}"
                                       Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"
                                       AutomationProperties.Name="Khởi động cùng Windows" />
+                            <Border Background="{DynamicResource AccentSoftBrush}" BorderBrush="{DynamicResource AccentBrush}"
+                                    BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,10"
+                                    Visibility="{Binding ShowStartupConsentPrompt, Converter={StaticResource BoolToVis}}">
+                                <DockPanel LastChildFill="False">
+                                    <TextBlock Text="Bạn có muốn bật SnapSpace khởi động cùng Windows không?"
+                                               VerticalAlignment="Center" FontSize="12.5" TextWrapping="Wrap" MaxWidth="380" />
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                        <Button Content="Để sau" Style="{StaticResource SecondaryButtonStyle}" Padding="10,4"
+                                                Command="{Binding DeclineStartupConsentCommand}" Margin="0,0,6,0" />
+                                        <Button Content="Bật ngay" Style="{StaticResource PrimaryButtonStyle}" Padding="10,4"
+                                                Command="{Binding AcceptStartupConsentCommand}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
                             <CheckBox Content="Khởi động ẩn trong khay hệ thống khi mở cùng Windows"
                                       IsChecked="{Binding StartMinimizedToTray, Mode=TwoWay}"
                                       Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"

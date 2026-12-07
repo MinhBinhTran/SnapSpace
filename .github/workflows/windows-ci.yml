@@ -1,0 +1,78 @@
+name: SnapSpace Windows CI
+
+on:
+  push:
+    branches: [ main, "feature/**", "fix/**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Prepare log directory
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "artifacts/ci-logs" | Out-Null
+
+      - name: Restore dependencies
+        shell: pwsh
+        run: |
+          dotnet restore SnapSpace.slnx 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/restore.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Debug
+        shell: pwsh
+        run: |
+          dotnet build SnapSpace.slnx -c Debug --no-restore -warnaserror 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/build-debug.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          dotnet build SnapSpace.slnx -c Release --no-restore -warnaserror 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/build-release.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run deterministic tests (Debug, excluding InteractiveDesktop)
+        shell: pwsh
+        run: |
+          dotnet run --project tests/SnapSpace.Core.Tests/SnapSpace.Core.Tests.csproj -c Debug --no-build -- -notrait "Category=InteractiveDesktop" -xml "artifacts/ci-logs/core-tests-debug.xml" 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/test-core-debug.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project tests/SnapSpace.Windows.Tests/SnapSpace.Windows.Tests.csproj -c Debug --no-build -- -notrait "Category=InteractiveDesktop" -xml "artifacts/ci-logs/windows-tests-debug.xml" 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/test-windows-debug.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run deterministic tests (Release, excluding InteractiveDesktop)
+        shell: pwsh
+        run: |
+          dotnet run --project tests/SnapSpace.Core.Tests/SnapSpace.Core.Tests.csproj -c Release --no-build -- -notrait "Category=InteractiveDesktop" -xml "artifacts/ci-logs/core-tests-release.xml" 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/test-core-release.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project tests/SnapSpace.Windows.Tests/SnapSpace.Windows.Tests.csproj -c Release --no-build -- -notrait "Category=InteractiveDesktop" -xml "artifacts/ci-logs/windows-tests-release.xml" 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/test-windows-release.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: NuGet vulnerability audit
+        shell: pwsh
+        run: |
+          $audit = dotnet list SnapSpace.slnx package --vulnerable --include-transitive 2>&1 | Tee-Object -FilePath "artifacts/ci-logs/nuget-audit.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($audit -match "has the following vulnerable packages") {
+            Write-Error "Vulnerable NuGet packages detected. See artifacts/ci-logs/nuget-audit.log."
+            exit 1
+          }
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapspace-ci-verification-logs
+          path: artifacts/ci-logs/
+          retention-days: 14

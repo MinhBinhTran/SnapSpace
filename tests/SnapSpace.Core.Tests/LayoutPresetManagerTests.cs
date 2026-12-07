@@ -88,4 +88,107 @@ public class LayoutPresetManagerTests
         Assert.Equal("split-67", LayoutPresetManager.ResolvePreferredLayoutId("MON2", prefs, BuiltInLayouts.All));
         Assert.Equal("split-67", LayoutPresetManager.ResolvePreferredLayoutId("MISSING", prefs, BuiltInLayouts.All));
     }
+
+    [Theory]
+    [InlineData(CustomPresetTemplateKind.FullInset, 1)]
+    [InlineData(CustomPresetTemplateKind.Centered, 1)]
+    [InlineData(CustomPresetTemplateKind.TwoColumns, 2)]
+    [InlineData(CustomPresetTemplateKind.TwoRows, 2)]
+    [InlineData(CustomPresetTemplateKind.ThreeColumns, 3)]
+    [InlineData(CustomPresetTemplateKind.MainAndTwoSide, 3)]
+    [InlineData(CustomPresetTemplateKind.MainAndThreeSide, 4)]
+    [InlineData(CustomPresetTemplateKind.Grid2x2, 4)]
+    [InlineData(CustomPresetTemplateKind.MainAndFourSide, 5)]
+    [InlineData(CustomPresetTemplateKind.Grid3x2, 6)]
+    [InlineData(CustomPresetTemplateKind.Grid2x3, 6)]
+    [InlineData(CustomPresetTemplateKind.MainAndSixSide, 7)]
+    [InlineData(CustomPresetTemplateKind.Grid4x2, 8)]
+    [InlineData(CustomPresetTemplateKind.Grid2x4, 8)]
+    public void SupportsFullOneToEightZoneTemplatesAndRestoresExactParameters(
+        CustomPresetTemplateKind template,
+        int expectedZones)
+    {
+        (bool ok, LayoutDefinition? def, string? err) = LayoutPresetManager.BuildFromTemplate(
+            $"custom-{template}",
+            $"Mẫu {template}",
+            template,
+            primaryPercent: 72,
+            middlePercent: 18,
+            widthPercent: 80,
+            heightPercent: 85);
+
+        Assert.True(ok, err);
+        Assert.NotNull(def);
+
+        LayoutComputationResult computed = LayoutEngine.Compute(
+            def,
+            GapSettings.Default,
+            new PhysicalRect(0, 0, 2560, 1440),
+            DpiScale.Standard);
+        Assert.True(computed.IsSuccess);
+        Assert.Equal(expectedZones, computed.Layout!.Zones.Count);
+
+        Assert.True(LayoutPresetManager.TryExtractTemplateParameters(def.Root, out ExtractedPresetParameters? extracted));
+        Assert.NotNull(extracted);
+        Assert.Equal(template, extracted.Template);
+
+        if (template is CustomPresetTemplateKind.TwoColumns or CustomPresetTemplateKind.TwoRows
+            or CustomPresetTemplateKind.ThreeColumns or CustomPresetTemplateKind.MainAndTwoSide
+            or CustomPresetTemplateKind.MainAndThreeSide or CustomPresetTemplateKind.MainAndFourSide
+            or CustomPresetTemplateKind.MainAndSixSide)
+        {
+            Assert.Equal(72, extracted.PrimaryPercent);
+        }
+
+        if (template == CustomPresetTemplateKind.ThreeColumns)
+            Assert.Equal(18, extracted.MiddlePercent);
+
+        if (template == CustomPresetTemplateKind.Centered)
+        {
+            Assert.Equal(80, extracted.WidthPercent);
+            Assert.Equal(85, extracted.HeightPercent);
+        }
+    }
+
+    [Fact]
+    public void EditorSessionPreservesGeometryOnNoOpSaveAndRenameOnly()
+    {
+        (bool ok, LayoutDefinition? original, _) = LayoutPresetManager.BuildFromTemplate(
+            "custom-keep",
+            "Gốc 75:25",
+            CustomPresetTemplateKind.TwoColumns,
+            primaryPercent: 75);
+        Assert.True(ok);
+        Assert.NotNull(original);
+
+        // Opening and saving without changes preserves exact template & geometry.
+        var sessionNoOp = new LayoutPresetEditorSession(original);
+        Assert.Equal(CustomPresetTemplateKind.TwoColumns, sessionNoOp.Template);
+        Assert.Equal(75, sessionNoOp.PrimaryPercent);
+        (bool saveNoOp, LayoutDefinition? savedNoOp, _) = sessionNoOp.BuildResult();
+        Assert.True(saveNoOp);
+        Assert.Equal(original.Root, savedNoOp!.Root);
+        Assert.Equal(original.Description, savedNoOp.Description);
+
+        // Renaming only preserves exact geometry even for an unrecognized custom tree.
+        var customTree = new LayoutDefinition(
+            "custom-complex",
+            "Phức tạp",
+            "Cây tùy biến",
+            new SplitLayoutNode(
+                SplitOrientation.Columns,
+                [
+                    new SplitBranch(25, new LeafLayoutNode()),
+                    new SplitBranch(75, new LeafLayoutNode())
+                ]),
+            IsBuiltIn: false);
+
+        var sessionRename = new LayoutPresetEditorSession(customTree);
+        sessionRename.Name = "Phức tạp đã đổi tên";
+        (bool saveRename, LayoutDefinition? renamed, _) = sessionRename.BuildResult();
+        Assert.True(saveRename);
+        Assert.Equal("Phức tạp đã đổi tên", renamed!.Name);
+        Assert.Equal(customTree.Root, renamed.Root);
+        Assert.Equal(customTree.Description, renamed.Description);
+    }
 }

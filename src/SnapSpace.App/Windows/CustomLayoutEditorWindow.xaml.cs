@@ -14,7 +14,7 @@ public partial class CustomLayoutEditorWindow : Window
     private readonly MonitorInfo monitor;
     private readonly GapSettings gaps;
     private readonly AppThemeMode themeMode;
-    private readonly string editingId;
+    private readonly LayoutPresetEditorSession session;
     private readonly bool isInitialized;
 
     public CustomLayoutEditorWindow(
@@ -26,35 +26,45 @@ public partial class CustomLayoutEditorWindow : Window
         this.monitor = monitor ?? throw new ArgumentNullException(nameof(monitor));
         this.gaps = gaps;
         this.themeMode = themeMode;
-        editingId = existing?.Id ?? LayoutPresetManager.GenerateCustomId();
+        session = new LayoutPresetEditorSession(existing);
 
         InitializeComponent();
 
-        TemplateComboBox.ItemsSource = new TemplateOption[]
-        {
-            new(CustomPresetTemplateKind.TwoColumns, "Hai cột (60:40, 75:25...)"),
-            new(CustomPresetTemplateKind.TwoRows, "Hai hàng (Trên / Dưới)"),
-            new(CustomPresetTemplateKind.ThreeColumns, "Ba cột tùy chỉnh"),
-            new(CustomPresetTemplateKind.MainAndTwoSide, "Một chính + hai phụ"),
-            new(CustomPresetTemplateKind.MainAndThreeSide, "Một chính + ba phụ"),
+        TemplateOption[] options =
+        [
+            new(CustomPresetTemplateKind.FullInset, "Toàn vùng có viền (1 vùng)"),
+            new(CustomPresetTemplateKind.Centered, "Căn giữa (1 vùng)"),
+            new(CustomPresetTemplateKind.TwoColumns, "Hai cột (2 vùng: 60:40, 75:25...)"),
+            new(CustomPresetTemplateKind.TwoRows, "Hai hàng (2 vùng: Trên / Dưới)"),
+            new(CustomPresetTemplateKind.ThreeColumns, "Ba cột tùy chỉnh (3 vùng)"),
+            new(CustomPresetTemplateKind.MainAndTwoSide, "Một chính + hai phụ (3 vùng)"),
+            new(CustomPresetTemplateKind.MainAndThreeSide, "Một chính + ba phụ (4 vùng)"),
             new(CustomPresetTemplateKind.Grid2x2, "Lưới 2×2 (4 vùng)"),
+            new(CustomPresetTemplateKind.MainAndFourSide, "Một chính + bốn phụ (5 vùng)"),
             new(CustomPresetTemplateKind.Grid3x2, "Lưới 2×3 (6 vùng)"),
             new(CustomPresetTemplateKind.Grid2x3, "Lưới 3×2 (6 vùng)"),
-            new(CustomPresetTemplateKind.Centered, "Căn giữa")
-        };
+            new(CustomPresetTemplateKind.MainAndSixSide, "Một chính + sáu phụ (7 vùng)"),
+            new(CustomPresetTemplateKind.Grid4x2, "Lưới 2×4 (8 vùng)"),
+            new(CustomPresetTemplateKind.Grid2x4, "Lưới 4×2 (8 vùng)")
+        ];
+        TemplateComboBox.ItemsSource = options;
         TemplateComboBox.DisplayMemberPath = nameof(TemplateOption.DisplayName);
-        TemplateComboBox.SelectedIndex = 0;
+
+        TemplateOption? initialOption = options.FirstOrDefault(o => o.Kind == session.Template) ?? options[2];
+        TemplateComboBox.SelectedItem = initialOption;
+
+        PrimaryRatioSlider.Value = session.PrimaryPercent;
+        MiddleRatioSlider.Value = session.MiddlePercent;
+        CenteredWidthSlider.Value = session.WidthPercent;
+        CenteredHeightSlider.Value = session.HeightPercent;
 
         if (existing is not null)
         {
             Title = "Chỉnh sửa bố cục tùy chỉnh";
             HeaderText.Text = "Chỉnh sửa bố cục tùy chỉnh";
-            NameTextBox.Text = existing.Name;
         }
-        else
-        {
-            NameTextBox.Text = "Bố cục 60:40";
-        }
+
+        NameTextBox.Text = session.Name;
 
         isInitialized = true;
         UpdateVisibilityForTemplate();
@@ -75,7 +85,17 @@ public partial class CustomLayoutEditorWindow : Window
         if (!isInitialized)
             return;
 
+        UpdateSessionGeometry();
         UpdateVisibilityForTemplate();
+        RecomputePreview();
+    }
+
+    private void OnNameChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!isInitialized)
+            return;
+
+        session.Name = NameTextBox.Text;
         RecomputePreview();
     }
 
@@ -84,6 +104,7 @@ public partial class CustomLayoutEditorWindow : Window
         if (!isInitialized)
             return;
 
+        UpdateSessionGeometry();
         RecomputePreview();
     }
 
@@ -99,7 +120,8 @@ public partial class CustomLayoutEditorWindow : Window
 
     private void OnSaveClicked(object sender, RoutedEventArgs e)
     {
-        (bool ok, LayoutDefinition? def, string? err) = BuildCandidate();
+        session.Name = NameTextBox.Text;
+        (bool ok, LayoutDefinition? def, string? err) = session.BuildResult();
         if (!ok || def is null)
         {
             ShowError(err ?? "Bố cục không hợp lệ.");
@@ -111,6 +133,19 @@ public partial class CustomLayoutEditorWindow : Window
         Close();
     }
 
+    private void UpdateSessionGeometry()
+    {
+        if (TemplateComboBox.SelectedItem is not TemplateOption option)
+            return;
+
+        session.UpdateGeometry(
+            option.Kind,
+            (int)Math.Round(PrimaryRatioSlider.Value),
+            (int)Math.Round(MiddleRatioSlider.Value),
+            (int)Math.Round(CenteredWidthSlider.Value),
+            (int)Math.Round(CenteredHeightSlider.Value));
+    }
+
     private void UpdateVisibilityForTemplate()
     {
         if (TemplateComboBox.SelectedItem is not TemplateOption option)
@@ -120,7 +155,9 @@ public partial class CustomLayoutEditorWindow : Window
             or CustomPresetTemplateKind.TwoRows
             or CustomPresetTemplateKind.ThreeColumns
             or CustomPresetTemplateKind.MainAndTwoSide
-            or CustomPresetTemplateKind.MainAndThreeSide;
+            or CustomPresetTemplateKind.MainAndThreeSide
+            or CustomPresetTemplateKind.MainAndFourSide
+            or CustomPresetTemplateKind.MainAndSixSide;
 
         RatioPanel.Visibility = usesPrimaryRatio ? Visibility.Visible : Visibility.Collapsed;
         MiddlePanel.Visibility = option.Kind == CustomPresetTemplateKind.ThreeColumns
@@ -143,7 +180,7 @@ public partial class CustomLayoutEditorWindow : Window
         CenteredWidthText.Text = $"{cw}%";
         CenteredHeightText.Text = $"{ch}%";
 
-        (bool ok, LayoutDefinition? def, string? err) = BuildCandidate();
+        (bool ok, LayoutDefinition? def, string? err) = session.BuildResult();
         if (!ok || def is null)
         {
             PreviewControl.Layout = null;
@@ -164,21 +201,6 @@ public partial class CustomLayoutEditorWindow : Window
         PreviewControl.Layout = computed.Layout;
         ValidationErrorText.Visibility = Visibility.Collapsed;
         SaveButton.IsEnabled = true;
-    }
-
-    private (bool IsValid, LayoutDefinition? Definition, string? ErrorMessage) BuildCandidate()
-    {
-        if (TemplateComboBox.SelectedItem is not TemplateOption option)
-            return (false, null, "Vui lòng chọn mẫu bố cục.");
-
-        return LayoutPresetManager.BuildFromTemplate(
-            editingId,
-            NameTextBox.Text,
-            option.Kind,
-            primaryPercent: (int)Math.Round(PrimaryRatioSlider.Value),
-            middlePercent: (int)Math.Round(MiddleRatioSlider.Value),
-            widthPercent: (int)Math.Round(CenteredWidthSlider.Value),
-            heightPercent: (int)Math.Round(CenteredHeightSlider.Value));
     }
 
     private void ShowError(string message)

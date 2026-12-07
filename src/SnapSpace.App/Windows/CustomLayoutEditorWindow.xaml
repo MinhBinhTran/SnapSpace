@@ -15,7 +15,7 @@
             <TextBox x:Name="NameTextBox" Padding="9,7" Margin="0,0,0,12"
                      Background="{DynamicResource PanelBrush}" Foreground="{DynamicResource TextBrush}"
                      BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                     TextChanged="OnInputChanged"
+                     TextChanged="OnNameChanged"
                      AutomationProperties.Name="Tên bố cục tùy chỉnh" />
 
             <TextBlock Text="Mẫu cấu trúc" FontSize="12" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,5" />

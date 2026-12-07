@@ -78,5 +78,30 @@ public class InteractionTests
         sm.OnWindowDestroyed(window.Handle);
         Assert.True(sm.IsCancelled);
         Assert.False(sm.End(isShiftDownAtEnd: true).ShouldPlace);
+
+        // 6. Cross-monitor DPI resize (96 -> 144 DPI = 1.5x) is NOT misclassified as manual resize.
+        var mon144 = new MonitorInfo(
+            @"\\.\DISPLAY2",
+            @"\\.\DISPLAY2",
+            false,
+            new PhysicalRect(2560, 0, 5120, 1440),
+            new PhysicalRect(2560, 0, 5120, 1400),
+            new DpiScale(144, 144));
+        ComputedLayout layout144 = LayoutEngine.Compute(
+            BuiltInLayouts.Split67,
+            GapSettings.Default,
+            mon144.WorkArea,
+            mon144.Dpi).Layout!;
+
+        sm.Start(window, startBounds, DpiScale.Standard);
+        var scaledBounds = new PhysicalRect(2600, 100, 3800, 1000); // 800x600 -> 1200x900 (1.5x)
+        DragTickResult crossDpiTick = sm.Tick(4800, 400, scaledBounds, isShiftDown: true, isEscDown: false, mon144, layout144, mon144.Dpi);
+        Assert.True(crossDpiTick.ShowOverlay);
+        Assert.False(sm.IsResize);
+
+        // EndWithFinalSample uses fresh drop coordinates (zone 0 at x=2700 instead of previous zone 1 at x=4800).
+        DragEndResult dropResult = sm.EndWithFinalSample(2700, 400, scaledBounds, isShiftDownAtEnd: true, isEscDownAtEnd: false, mon144, layout144, mon144.Dpi);
+        Assert.True(dropResult.ShouldPlace);
+        Assert.Equal(0, dropResult.TargetZone!.Index);
     }
 }

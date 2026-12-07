@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using SnapSpace.Core.Geometry;
 using SnapSpace.Core.Interaction;
 using SnapSpace.Core.Layouts;
@@ -9,25 +8,55 @@ using SnapSpace.Windows.Native;
 namespace SnapSpace.Windows.Interaction;
 
 public sealed record DragOverlayUpdate(
+    long SequenceId,
     bool ShowOverlay,
     MonitorInfo? Monitor,
     ComputedLayout? Layout,
     int? HoveredZoneIndex);
+
+public interface IDragInputProvider
+{
+    bool TryGetCursorPos(out int x, out int y);
+    bool IsKeyDown(int virtualKey);
+}
+
+public sealed class Win32DragInputProvider : IDragInputProvider
+{
+    public bool TryGetCursorPos(out int x, out int y)
+    {
+        if (NativeMethods.GetCursorPos(out POINT pt))
+        {
+            x = pt.X;
+            y = pt.Y;
+            return true;
+        }
+
+        x = 0;
+        y = 0;
+        return false;
+    }
+
+    public bool IsKeyDown(int virtualKey) => (NativeMethods.GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
 
 public sealed class DragMoveMonitorService : IDisposable
 {
     private readonly IWindowPlatform platform;
     private readonly WindowDiscoveryService discoveryService;
     private readonly WindowPlacementService placementService;
+    private readonly IDragInputProvider inputProvider;
     private readonly DragSessionStateMachine stateMachine = new();
     private readonly Func<(LayoutDefinition Layout, GapSettings Gaps)> settingsProvider;
     private readonly Action<DragOverlayUpdate> overlayCallback;
+    private readonly object stateLock = new();
 
     private NativeMethods.WinEventDelegate? winEventDelegate;
     private IntPtr moveSizeStartHook;
     private IntPtr moveSizeEndHook;
     private IntPtr destroyHook;
     private Timer? dragPollTimer;
+    private long generation;
+    private long sequenceCounter;
     private bool isStarted;
     private bool disposed;
 
@@ -36,68 +65,226 @@ public sealed class DragMoveMonitorService : IDisposable
         WindowDiscoveryService discoveryService,
         WindowPlacementService placementService,
         Func<(LayoutDefinition Layout, GapSettings Gaps)> settingsProvider,
-        Action<DragOverlayUpdate> overlayCallback)
+        Action<DragOverlayUpdate> overlayCallback,
+        IDragInputProvider? inputProvider = null)
     {
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
         this.discoveryService = discoveryService ?? throw new ArgumentNullException(nameof(discoveryService));
         this.placementService = placementService ?? throw new ArgumentNullException(nameof(placementService));
         this.settingsProvider = settingsProvider ?? throw new ArgumentNullException(nameof(settingsProvider));
         this.overlayCallback = overlayCallback ?? throw new ArgumentNullException(nameof(overlayCallback));
+        this.inputProvider = inputProvider ?? new Win32DragInputProvider();
     }
 
-    public bool IsRunning => isStarted && !disposed;
+    public bool IsRunning
+    {
+        get
+        {
+            lock (stateLock)
+                return isStarted && !disposed;
+        }
+    }
 
     public bool Start()
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        if (isStarted)
-            return true;
-
-        winEventDelegate = OnWinEvent;
-        uint flags = NativeConstants.WinEventOutOfContext | NativeConstants.WinEventSkipOwnProcess;
-
-        moveSizeStartHook = NativeMethods.SetWinEventHook(
-            NativeConstants.EventSystemMoveSizeStart,
-            NativeConstants.EventSystemMoveSizeStart,
-            IntPtr.Zero,
-            winEventDelegate,
-            0,
-            0,
-            flags);
-
-        moveSizeEndHook = NativeMethods.SetWinEventHook(
-            NativeConstants.EventSystemMoveSizeEnd,
-            NativeConstants.EventSystemMoveSizeEnd,
-            IntPtr.Zero,
-            winEventDelegate,
-            0,
-            0,
-            flags);
-
-        destroyHook = NativeMethods.SetWinEventHook(
-            NativeConstants.EventObjectDestroy,
-            NativeConstants.EventObjectDestroy,
-            IntPtr.Zero,
-            winEventDelegate,
-            0,
-            0,
-            flags);
-
-        if (moveSizeStartHook == IntPtr.Zero || moveSizeEndHook == IntPtr.Zero)
+        lock (stateLock)
         {
-            Stop();
-            return false;
-        }
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (isStarted)
+                return true;
 
-        isStarted = true;
-        return true;
+            winEventDelegate = OnWinEvent;
+            uint flags = NativeConstants.WinEventOutOfContext | NativeConstants.WinEventSkipOwnProcess;
+
+            moveSizeStartHook = NativeMethods.SetWinEventHook(
+                NativeConstants.EventSystemMoveSizeStart,
+                NativeConstants.EventSystemMoveSizeStart,
+                IntPtr.Zero,
+                winEventDelegate,
+                0,
+                0,
+                flags);
+
+            moveSizeEndHook = NativeMethods.SetWinEventHook(
+                NativeConstants.EventSystemMoveSizeEnd,
+                NativeConstants.EventSystemMoveSizeEnd,
+                IntPtr.Zero,
+                winEventDelegate,
+                0,
+                0,
+                flags);
+
+            destroyHook = NativeMethods.SetWinEventHook(
+                NativeConstants.EventObjectDestroy,
+                NativeConstants.EventObjectDestroy,
+                IntPtr.Zero,
+                winEventDelegate,
+                0,
+                0,
+                flags);
+
+            if (moveSizeStartHook == IntPtr.Zero || moveSizeEndHook == IntPtr.Zero)
+            {
+                StopInternal();
+                return false;
+            }
+
+            isStarted = true;
+            return true;
+        }
     }
 
     public void Stop()
     {
-        StopDragTimer();
+        DragOverlayUpdate hideUpdate;
+        lock (stateLock)
+        {
+            hideUpdate = StopInternal();
+        }
+
+        overlayCallback(hideUpdate);
+    }
+
+    public void NotifyDisplayTopologyChanged()
+    {
+        DragOverlayUpdate? hideUpdate = null;
+        lock (stateLock)
+        {
+            if (disposed)
+                return;
+
+            if (stateMachine.IsActive)
+            {
+                generation++;
+                stateMachine.OnTopologyChanged();
+                StopDragTimerLocked();
+                hideUpdate = CreateHideUpdateLocked();
+            }
+        }
+
+        if (hideUpdate is not null)
+            overlayCallback(hideUpdate);
+    }
+
+    public void Dispose()
+    {
+        DragOverlayUpdate? hideUpdate = null;
+        lock (stateLock)
+        {
+            if (disposed)
+                return;
+
+            hideUpdate = StopInternal();
+            disposed = true;
+        }
+
+        if (hideUpdate is not null)
+            overlayCallback(hideUpdate);
+    }
+
+    internal void HandleMoveSizeStart(long handle)
+    {
+        RawWindowRecord? raw = platform.InspectWindow(handle);
+        if (raw is null || !raw.IsValidHandle)
+            return;
+
+        WindowCandidate candidate = discoveryService.Evaluate(raw);
+        if (!candidate.IsEligible)
+            return;
+
+        MonitorInfo? startMonitor = platform.GetMonitorForWindow(handle);
+        long activeGen;
+        lock (stateLock)
+        {
+            if (disposed)
+                return;
+
+            generation++;
+            activeGen = generation;
+            stateMachine.Start(candidate.Identity, raw.NativeBounds, startMonitor?.Dpi);
+            StartDragTimerLocked(activeGen);
+        }
+
+        RunTick(activeGen);
+    }
+
+    internal void HandleMoveSizeEnd(long handle)
+    {
+        DragEndResult endResult;
+        DragOverlayUpdate hideUpdate;
+        WindowIdentity activeWindow;
+
+        lock (stateLock)
+        {
+            if (disposed || !stateMachine.IsActive || stateMachine.ActiveWindow.Handle != handle)
+                return;
+
+            activeWindow = stateMachine.ActiveWindow;
+            generation++;
+            StopDragTimerLocked();
+
+            (int cursorX, int cursorY, PhysicalRect currentNative, bool shiftDown, bool escDown, MonitorInfo? cursorMonitor, ComputedLayout? monitorLayout, DpiScale? windowDpi) =
+                SampleCurrentDragState(activeWindow.Handle);
+
+            endResult = stateMachine.EndWithFinalSample(
+                cursorX,
+                cursorY,
+                currentNative,
+                shiftDown,
+                escDown,
+                cursorMonitor,
+                monitorLayout,
+                windowDpi);
+
+            hideUpdate = CreateHideUpdateLocked();
+        }
+
+        overlayCallback(hideUpdate);
+
+        if (endResult.ShouldPlace
+            && endResult.TargetWindow is WindowIdentity targetWindow
+            && endResult.TargetMonitor is MonitorInfo targetMonitor
+            && endResult.TargetZone is LayoutZone targetZone)
+        {
+            _ = ApplyDropSafelyAsync(targetWindow, targetMonitor, targetZone);
+        }
+    }
+
+    internal void HandleWindowDestroyed(long handle)
+    {
+        DragOverlayUpdate? hideUpdate = null;
+        lock (stateLock)
+        {
+            if (disposed || !stateMachine.IsActive || stateMachine.ActiveWindow.Handle != handle)
+                return;
+
+            generation++;
+            stateMachine.OnWindowDestroyed(handle);
+            StopDragTimerLocked();
+            hideUpdate = CreateHideUpdateLocked();
+        }
+
+        overlayCallback(hideUpdate);
+    }
+
+    internal void RunSingleTickForTest()
+    {
+        long gen;
+        lock (stateLock)
+        {
+            if (disposed || !stateMachine.IsActive)
+                return;
+            gen = generation;
+        }
+
+        RunTick(gen);
+    }
+
+    private DragOverlayUpdate StopInternal()
+    {
+        generation++;
+        StopDragTimerLocked();
         stateMachine.Reset();
-        overlayCallback(new DragOverlayUpdate(false, null, null, null));
 
         if (moveSizeStartHook != IntPtr.Zero)
         {
@@ -119,15 +306,7 @@ public sealed class DragMoveMonitorService : IDisposable
 
         winEventDelegate = null;
         isStarted = false;
-    }
-
-    public void Dispose()
-    {
-        if (disposed)
-            return;
-
-        Stop();
-        disposed = true;
+        return CreateHideUpdateLocked();
     }
 
     private void OnWinEvent(
@@ -143,127 +322,139 @@ public sealed class DragMoveMonitorService : IDisposable
             return;
 
         long handle = hwnd.ToInt64();
-
-        if (eventType == NativeConstants.EventObjectDestroy)
+        switch (eventType)
         {
-            if (stateMachine.IsActive && stateMachine.ActiveWindow.Handle == handle)
-            {
-                stateMachine.OnWindowDestroyed(handle);
-                StopDragTimer();
-                overlayCallback(new DragOverlayUpdate(false, null, null, null));
-            }
-            return;
-        }
-
-        if (eventType == NativeConstants.EventSystemMoveSizeStart)
-        {
-            RawWindowRecord? raw = platform.InspectWindow(handle);
-            if (raw is null || !raw.IsValidHandle)
-                return;
-
-            WindowCandidate candidate = discoveryService.Evaluate(raw);
-            if (!candidate.IsEligible)
-                return;
-
-            stateMachine.Start(candidate.Identity, raw.NativeBounds);
-            StartDragTimer();
-            TickDragState();
-            return;
-        }
-
-        if (eventType == NativeConstants.EventSystemMoveSizeEnd)
-        {
-            StopDragTimer();
-            bool shiftDown = IsKeyDown(NativeConstants.VkShift);
-            DragEndResult endResult = stateMachine.End(shiftDown);
-            overlayCallback(new DragOverlayUpdate(false, null, null, null));
-
-            if (endResult.ShouldPlace
-                && endResult.TargetWindow is WindowIdentity targetWindow
-                && endResult.TargetMonitor is MonitorInfo targetMonitor
-                && endResult.TargetZone is LayoutZone targetZone)
-            {
-                _ = placementService.ApplyBatchAsync(
-                    [new WindowPlacementRequest(targetWindow, targetZone.Bounds, targetMonitor.Id)]);
-            }
+            case NativeConstants.EventObjectDestroy:
+                HandleWindowDestroyed(handle);
+                break;
+            case NativeConstants.EventSystemMoveSizeStart:
+                HandleMoveSizeStart(handle);
+                break;
+            case NativeConstants.EventSystemMoveSizeEnd:
+                HandleMoveSizeEnd(handle);
+                break;
         }
     }
 
-    private void StartDragTimer()
+    private void StartDragTimerLocked(long expectedGen)
     {
-        StopDragTimer();
-        dragPollTimer = new Timer(_ => TickDragState(), null, 0, 25);
+        StopDragTimerLocked();
+        dragPollTimer = new Timer(_ => RunTick(expectedGen), null, 25, 25);
     }
 
-    private void StopDragTimer()
+    private void StopDragTimerLocked()
     {
         dragPollTimer?.Dispose();
         dragPollTimer = null;
     }
 
-    private void TickDragState()
+    private void RunTick(long expectedGen)
     {
-        if (disposed || !stateMachine.IsActive)
-            return;
+        DragOverlayUpdate? update = null;
+        long activeHandle;
 
-        bool shiftDown = IsKeyDown(NativeConstants.VkShift);
-        bool escDown = IsKeyDown(NativeConstants.VkEscape);
+        lock (stateLock)
+        {
+            if (disposed || !stateMachine.IsActive || stateMachine.IsCancelled || generation != expectedGen)
+                return;
+
+            activeHandle = stateMachine.ActiveWindow.Handle;
+        }
+
+        (int cursorX, int cursorY, PhysicalRect currentNative, bool shiftDown, bool escDown, MonitorInfo? cursorMonitor, ComputedLayout? monitorLayout, DpiScale? windowDpi) =
+            SampleCurrentDragState(activeHandle);
+
+        lock (stateLock)
+        {
+            if (disposed || !stateMachine.IsActive || stateMachine.IsCancelled || generation != expectedGen)
+                return;
+
+            DragTickResult tick = stateMachine.Tick(
+                cursorX,
+                cursorY,
+                currentNative,
+                shiftDown,
+                escDown,
+                cursorMonitor,
+                monitorLayout,
+                windowDpi);
+
+            if (tick.Cancelled)
+                StopDragTimerLocked();
+
+            update = new DragOverlayUpdate(
+                ++sequenceCounter,
+                tick.ShowOverlay,
+                tick.OverlayMonitor,
+                tick.OverlayLayout,
+                tick.HoveredZoneIndex);
+        }
+
+        overlayCallback(update);
+    }
+
+    private (
+        int CursorX,
+        int CursorY,
+        PhysicalRect CurrentNative,
+        bool ShiftDown,
+        bool EscDown,
+        MonitorInfo? CursorMonitor,
+        ComputedLayout? MonitorLayout,
+        DpiScale? WindowDpi) SampleCurrentDragState(long activeHandle)
+    {
+        bool shiftDown = inputProvider.IsKeyDown(NativeConstants.VkShift);
+        bool escDown = inputProvider.IsKeyDown(NativeConstants.VkEscape);
 
         PhysicalRect currentNative = default;
-        if (platform.TryGetWindowBounds(stateMachine.ActiveWindow.Handle, out PhysicalRect bounds, out _, out _, out _))
-            currentNative = bounds;
+        _ = platform.TryGetWindowBounds(activeHandle, out currentNative, out _, out _, out _);
+
+        MonitorInfo? windowMonitor = platform.GetMonitorForWindow(activeHandle);
+        DpiScale? windowDpi = windowMonitor?.Dpi;
 
         MonitorInfo? cursorMonitor = null;
         ComputedLayout? monitorLayout = null;
         int cursorX = 0;
         int cursorY = 0;
 
-        if (NativeMethods.GetCursorPos(out POINT pt))
+        if (inputProvider.TryGetCursorPos(out cursorX, out cursorY) && shiftDown && !escDown)
         {
-            cursorX = pt.X;
-            cursorY = pt.Y;
-            if (shiftDown && !escDown)
-            {
-                IntPtr hMon = NativeMethods.MonitorFromPoint(pt, NativeConstants.MonitorDefaultToNull);
-                if (hMon != IntPtr.Zero)
-                {
-                    cursorMonitor = platform.EnumerateMonitors()
-                        .FirstOrDefault(m => m.MonitorBounds.Left <= pt.X && pt.X < m.MonitorBounds.Right
-                                          && m.MonitorBounds.Top <= pt.Y && pt.Y < m.MonitorBounds.Bottom);
-                }
+            int cx = cursorX;
+            int cy = cursorY;
+            cursorMonitor = platform.EnumerateMonitors()
+                .FirstOrDefault(m => m.MonitorBounds.Left <= cx && cx < m.MonitorBounds.Right
+                                  && m.MonitorBounds.Top <= cy && cy < m.MonitorBounds.Bottom);
 
-                if (cursorMonitor is not null)
-                {
-                    (LayoutDefinition layoutDef, GapSettings gaps) = settingsProvider();
-                    LayoutComputationResult computed = LayoutEngine.Compute(
-                        layoutDef,
-                        gaps,
-                        cursorMonitor.WorkArea,
-                        cursorMonitor.Dpi);
-                    if (computed.IsSuccess)
-                        monitorLayout = computed.Layout;
-                }
+            if (cursorMonitor is not null)
+            {
+                (LayoutDefinition layoutDef, GapSettings gaps) = settingsProvider();
+                LayoutComputationResult computed = LayoutEngine.Compute(
+                    layoutDef,
+                    gaps,
+                    cursorMonitor.WorkArea,
+                    cursorMonitor.Dpi);
+                if (computed.IsSuccess)
+                    monitorLayout = computed.Layout;
             }
         }
 
-        DragTickResult tick = stateMachine.Tick(
-            cursorX,
-            cursorY,
-            currentNative,
-            shiftDown,
-            escDown,
-            cursorMonitor,
-            monitorLayout);
-
-        if (tick.Cancelled)
-            StopDragTimer();
-
-        overlayCallback(new DragOverlayUpdate(
-            tick.ShowOverlay,
-            tick.OverlayMonitor,
-            tick.OverlayLayout,
-            tick.HoveredZoneIndex));
+        return (cursorX, cursorY, currentNative, shiftDown, escDown, cursorMonitor, monitorLayout, windowDpi);
     }
 
-    private static bool IsKeyDown(int vKey) => (NativeMethods.GetAsyncKeyState(vKey) & 0x8000) != 0;
+    private async Task ApplyDropSafelyAsync(WindowIdentity targetWindow, MonitorInfo targetMonitor, LayoutZone targetZone)
+    {
+        try
+        {
+            await placementService.ApplyBatchAsync(
+                [new WindowPlacementRequest(targetWindow, targetZone.Bounds, targetMonitor.Id)])
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // Keep hook callback path resilient even if window closes concurrently.
+        }
+    }
+
+    private DragOverlayUpdate CreateHideUpdateLocked() =>
+        new(++sequenceCounter, false, null, null, null);
 }

@@ -15,12 +15,14 @@ internal static class ThemeManager
     private static readonly Uri DarkUri = new("Themes/DarkTheme.xaml", UriKind.Relative);
     private static readonly Uri LightUri = new("Themes/LightTheme.xaml", UriKind.Relative);
 
+    public static Func<bool> SystemDarkThemeDetector { get; set; } = IsWindowsAppsDarkThemeEnabled;
+
     public static bool ResolveIsDark(AppThemeMode mode) =>
         mode switch
         {
             AppThemeMode.Dark => true,
             AppThemeMode.Light => false,
-            AppThemeMode.System => IsWindowsAppsDarkThemeEnabled(),
+            AppThemeMode.System => SystemDarkThemeDetector(),
             _ => true
         };
 
@@ -50,6 +52,12 @@ internal static class ThemeManager
         }
     }
 
+    public static IDisposable SubscribeSystemThemeChanges(Action onSystemThemeChanged)
+    {
+        ArgumentNullException.ThrowIfNull(onSystemThemeChanged);
+        return new SystemThemeSubscription(onSystemThemeChanged);
+    }
+
     private static bool IsWindowsAppsDarkThemeEnabled()
     {
         try
@@ -62,6 +70,33 @@ internal static class ThemeManager
         catch
         {
             return true;
+        }
+    }
+
+    private sealed class SystemThemeSubscription : IDisposable
+    {
+        private readonly Action callback;
+        private bool disposed;
+
+        public SystemThemeSubscription(Action callback)
+        {
+            this.callback = callback;
+            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+
+            disposed = true;
+            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        }
+
+        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (e.Category == UserPreferenceCategory.General)
+                callback();
         }
     }
 }

@@ -3,9 +3,9 @@ using SnapSpace.App.SystemTray;
 using SnapSpace.App.Themes;
 using SnapSpace.App.ViewModels;
 using SnapSpace.Windows;
+using SnapSpace.Windows.Integration;
 using SnapSpace.Windows.Native;
 using SnapSpace.Windows.Storage;
-using SnapSpace.Windows.Integration;
 
 namespace SnapSpace.App;
 
@@ -15,20 +15,28 @@ public partial class App : Application
     private MainViewModel? mainViewModel;
     private MainWindow? mainWindow;
     private TrayIconService? trayIcon;
+    private bool isMainWindowClosed;
     private bool isExiting;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
-        instance = SingleInstance.TryAcquire("SnapSpace");
-        if (instance is null)
+        (bool startMinimizedArg, string? settingsDir, bool smokeExitOnClose, bool shutdownRunning) = ParseArgs(e.Args);
+        if (shutdownRunning)
         {
-            Shutdown();
+            _ = SingleInstance.TrySignalShutdown("SnapSpace");
+            Shutdown(0);
             return;
         }
 
-        (bool startMinimizedArg, string? settingsDir, bool smokeExitOnClose) = ParseArgs(e.Args);
+        instance = SingleInstance.TryAcquire("SnapSpace");
+        if (instance is null)
+        {
+            Shutdown(0);
+            return;
+        }
+
         var settingsStore = new SettingsStore(settingsDir);
         var startupService = new StartupRegistrationService();
         SettingsLoadResult loadResult = await settingsStore.LoadAsync();
@@ -39,6 +47,7 @@ public partial class App : Application
         mainViewModel.ExitRequested += (_, _) => RequestExplicitExit();
 
         mainWindow = new MainWindow(mainViewModel, smokeExitOnClose, OnHiddenToTray);
+        mainWindow.Closed += (_, _) => isMainWindowClosed = true;
         MainWindow = mainWindow;
 
         trayIcon = new TrayIconService(() => mainViewModel?.CanUndo ?? false);
@@ -58,10 +67,10 @@ public partial class App : Application
         trayIcon.ExitRequested += (_, _) => Dispatcher.BeginInvoke(RequestExplicitExit);
 
         instance.ActivationRequested += (_, _) => Dispatcher.BeginInvoke(ShowAndActivateMainWindow);
+        instance.ShutdownRequested += (_, _) => Dispatcher.BeginInvoke(RequestExplicitExit);
 
         if (startMinimizedArg && mainViewModel.StartMinimizedToTray)
         {
-            // Ensure HWND is created so global hotkeys and drag hooks are active while hidden in tray.
             var _ = new System.Windows.Interop.WindowInteropHelper(mainWindow).EnsureHandle();
         }
         else
@@ -94,7 +103,7 @@ public partial class App : Application
 
     private void ShowAndActivateMainWindow()
     {
-        if (mainWindow is null || isExiting)
+        if (mainWindow is null || isExiting || isMainWindowClosed)
             return;
 
         if (!mainWindow.IsVisible)
@@ -119,7 +128,7 @@ public partial class App : Application
         {
             try
             {
-                mainViewModel.SaveSettingsNowAsync().GetAwaiter().GetResult();
+                Task.Run(() => mainViewModel.SaveSettingsNowAsync()).GetAwaiter().GetResult();
             }
             catch
             {
@@ -132,17 +141,22 @@ public partial class App : Application
         trayIcon?.Dispose();
         trayIcon = null;
 
-        mainWindow?.AllowExplicitClose();
-        mainWindow?.Close();
+        if (mainWindow is not null && !isMainWindowClosed)
+        {
+            mainWindow.AllowExplicitClose();
+            if (mainWindow.IsLoaded)
+                mainWindow.Close();
+        }
 
         Shutdown(0);
     }
 
-    private static (bool StartMinimized, string? SettingsDir, bool SmokeExitOnClose) ParseArgs(string[] args)
+    private static (bool StartMinimized, string? SettingsDir, bool SmokeExitOnClose, bool ShutdownRunning) ParseArgs(string[] args)
     {
         bool minimized = false;
         string? settingsDir = null;
         bool smokeExitOnClose = false;
+        bool shutdownRunning = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -154,12 +168,16 @@ public partial class App : Application
             {
                 smokeExitOnClose = true;
             }
+            else if (string.Equals(args[i], "--shutdown-running", StringComparison.OrdinalIgnoreCase))
+            {
+                shutdownRunning = true;
+            }
             else if (string.Equals(args[i], "--settings-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 settingsDir = args[++i];
             }
         }
 
-        return (minimized, settingsDir, smokeExitOnClose);
+        return (minimized, settingsDir, smokeExitOnClose, shutdownRunning);
     }
 }
