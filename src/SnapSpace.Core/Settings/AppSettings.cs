@@ -43,9 +43,37 @@ public sealed class CustomLayoutDto
     public LayoutNodeDto Root { get; set; } = new();
 }
 
+public sealed class MonitorProfilePreferenceDto
+{
+    public string MonitorStableId { get; set; } = string.Empty;
+    public string MonitorFriendlyName { get; set; } = string.Empty;
+    public string LayoutId { get; set; } = BuiltInLayouts.Default.Id;
+    public int OuterGapDip { get; set; } = LayoutDefaults.OuterGapDip;
+    public int InnerGapDip { get; set; } = LayoutDefaults.InnerGapDip;
+    public bool EnableAnimations { get; set; } = true;
+    public int AnimationDurationMs { get; set; } = 150;
+}
+
+public sealed class DisplayProfileDto
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string TopologyKind { get; set; } = "Unknown";
+    public string TopologySignature { get; set; } = string.Empty;
+    public List<string> MonitorStableIds { get; set; } = new();
+    public bool IsAutoCreated { get; set; } = true;
+    public Dictionary<string, MonitorProfilePreferenceDto> MonitorPreferences { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public string DefaultLayoutId { get; set; } = BuiltInLayouts.Default.Id;
+    public int DefaultOuterGapDip { get; set; } = LayoutDefaults.OuterGapDip;
+    public int DefaultInnerGapDip { get; set; } = LayoutDefaults.InnerGapDip;
+    public bool DefaultEnableAnimations { get; set; } = true;
+    public int DefaultAnimationDurationMs { get; set; } = 150;
+    public DateTimeOffset LastUsedUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
 public sealed class AppSettings
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string ThemeMode { get; set; } = "Dark";
@@ -61,15 +89,21 @@ public sealed class AppSettings
     public int AnimationDurationMs { get; set; } = 150;
     public bool EnableGlobalHotkeys { get; set; } = true;
     public bool EnableShiftDragOverlay { get; set; } = true;
+    public bool AutoSwitchDisplayProfiles { get; set; } = true;
+    public bool NotifyOnDisplayProfileChange { get; set; }
+    public string? ManualDisplayProfileId { get; set; }
+    public string? LastActiveDisplayProfileId { get; set; }
     public Dictionary<string, HotkeyGestureDto> Hotkeys { get; set; } = CreateDefaultHotkeys();
     public Dictionary<string, string> PreferredLayoutByMonitor { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<CustomLayoutDto> CustomLayouts { get; set; } = new();
+    public List<DisplayProfileDto> DisplayProfiles { get; set; } = new();
 
     public static AppSettings CreateDefault() => new();
 
     public void ValidateAndNormalize()
     {
-        if (SchemaVersion <= 0)
+        // Migrate v1 settings safely to v2 while preserving all existing user values.
+        if (SchemaVersion <= 1)
             SchemaVersion = CurrentSchemaVersion;
 
         if (!string.Equals(ThemeMode, "Dark", StringComparison.OrdinalIgnoreCase)
@@ -89,6 +123,36 @@ public sealed class AppSettings
         Hotkeys ??= CreateDefaultHotkeys();
         PreferredLayoutByMonitor ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         CustomLayouts ??= new List<CustomLayoutDto>();
+        DisplayProfiles ??= new List<DisplayProfileDto>();
+
+        var seenProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var normalizedProfiles = new List<DisplayProfileDto>(DisplayProfiles.Count);
+        foreach (DisplayProfileDto profile in DisplayProfiles)
+        {
+            if (profile is null || string.IsNullOrWhiteSpace(profile.Id) || !seenProfileIds.Add(profile.Id))
+                continue;
+
+            profile.DefaultOuterGapDip = Math.Clamp(profile.DefaultOuterGapDip, LayoutGapLimits.MinOuterGapDip, LayoutGapLimits.MaxOuterGapDip);
+            profile.DefaultInnerGapDip = Math.Clamp(profile.DefaultInnerGapDip, LayoutGapLimits.MinInnerGapDip, LayoutGapLimits.MaxInnerGapDip);
+            profile.DefaultAnimationDurationMs = Math.Clamp(profile.DefaultAnimationDurationMs, 120, 180);
+            if (string.IsNullOrWhiteSpace(profile.DefaultLayoutId))
+                profile.DefaultLayoutId = BuiltInLayouts.Default.Id;
+            profile.MonitorStableIds ??= new List<string>();
+            profile.MonitorPreferences ??= new Dictionary<string, MonitorProfilePreferenceDto>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (MonitorProfilePreferenceDto pref in profile.MonitorPreferences.Values)
+            {
+                if (string.IsNullOrWhiteSpace(pref.LayoutId))
+                    pref.LayoutId = profile.DefaultLayoutId;
+                pref.OuterGapDip = Math.Clamp(pref.OuterGapDip, LayoutGapLimits.MinOuterGapDip, LayoutGapLimits.MaxOuterGapDip);
+                pref.InnerGapDip = Math.Clamp(pref.InnerGapDip, LayoutGapLimits.MinInnerGapDip, LayoutGapLimits.MaxInnerGapDip);
+                pref.AnimationDurationMs = Math.Clamp(pref.AnimationDurationMs, 120, 180);
+            }
+
+            normalizedProfiles.Add(profile);
+        }
+
+        DisplayProfiles = normalizedProfiles;
     }
 
     public static Dictionary<string, HotkeyGestureDto> CreateDefaultHotkeys() =>

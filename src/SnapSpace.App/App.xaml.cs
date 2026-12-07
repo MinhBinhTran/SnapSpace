@@ -45,6 +45,8 @@ public partial class App : Application
         mainViewModel = new MainViewModel(new Win32WindowPlatform(), settingsStore, startupService);
         mainViewModel.ApplyLoadedSettings(loadResult);
         mainViewModel.ExitRequested += (_, _) => RequestExplicitExit();
+        mainViewModel.DisplayProfileNotificationRequested += (_, args) =>
+            Dispatcher.BeginInvoke(() => trayIcon?.ShowBalloon(args.Title, args.Message));
 
         mainWindow = new MainWindow(mainViewModel, smokeExitOnClose, OnHiddenToTray);
         mainWindow.Closed += (_, _) => isMainWindowClosed = true;

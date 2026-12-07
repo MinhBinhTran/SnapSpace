@@ -1,3 +1,4 @@
+using SnapSpace.Core.Display;
 using SnapSpace.Core.Geometry;
 using SnapSpace.Core.Windows;
 using SnapSpace.Windows.Native;
@@ -66,6 +67,9 @@ public sealed class WindowPlacementService
         public PhysicalRect EffectiveTarget { get; set; }
         public PhysicalRect NativeTarget { get; set; }
         public bool EligibleForAnimation { get; set; }
+        public double AnimationIntervalMs { get; set; } = 16.667;
+        public int AnimationDurationMs { get; set; } = 150;
+        public double NextAnimationDeadlineMs { get; set; }
         public PhysicalRect LastAnimatedRect { get; set; }
         public bool Completed { get; set; }
         public WindowPlacementOutcome? Outcome { get; set; }
@@ -569,8 +573,19 @@ public sealed class WindowPlacementService
         item.NativeTarget = nativeTarget;
         item.LastAnimatedRect = preNative;
 
-        item.EligibleForAnimation = animationsEnabled
-            && platform.IsSystemAnimationEnabled()
+        bool enableForItem = item.Request.EnableAnimationOverride ?? animationsEnabled;
+        MonitorAnimationPolicy policy = AdaptiveAnimationPolicy.Resolve(
+            item.TargetMonitor,
+            null,
+            enableForItem,
+            platform.IsSystemAnimationEnabled(),
+            item.Request.AnimationDurationMsOverride ?? options.AnimationDurationMs);
+
+        item.AnimationIntervalMs = policy.TargetFrameIntervalMs;
+        item.AnimationDurationMs = policy.DurationMs;
+        item.NextAnimationDeadlineMs = 0.0;
+
+        item.EligibleForAnimation = policy.ShouldAnimate
             && item.Candidate.IsResizable
             && item.Candidate.VisualState == WindowVisualState.Normal
             && string.Equals(item.Snapshot.MonitorId, item.TargetMonitor.Id, StringComparison.OrdinalIgnoreCase)
@@ -584,13 +599,12 @@ public sealed class WindowPlacementService
         List<PendingPlacementItem> items,
         CancellationToken cancellationToken)
     {
-        int totalMs = Math.Clamp(options.AnimationDurationMs, 120, 180);
+        int totalMs = items.Max(i => i.AnimationDurationMs);
         double detectedHz = ResolveEffectiveRefreshRateHz(items);
-        double baseIntervalMs = 1000.0 / detectedHz;
+        double baseIntervalMs = items.Min(i => i.AnimationIntervalMs);
         double effectiveIntervalMs = baseIntervalMs;
 
         long startTs = pacer.GetTimestamp();
-        double nextDeadlineMs = 0.0;
 
         int appliedFrames = 0;
         int skippedOverdue = 0;
@@ -609,31 +623,46 @@ public sealed class WindowPlacementService
             if (elapsedMs >= totalMs)
                 break;
 
-            // Skip overdue deadlines instead of queueing catch-up frames.
-            if (elapsedMs > nextDeadlineMs + effectiveIntervalMs)
-            {
-                int missed = (int)Math.Floor((elapsedMs - nextDeadlineMs) / effectiveIntervalMs);
-                if (missed > 0)
-                {
-                    skippedOverdue += missed;
-                    nextDeadlineMs += missed * effectiveIntervalMs;
-                }
-            }
-
-            double t = Math.Clamp(elapsedMs / totalMs, 0.0, 1.0);
-            if (t >= 0.995)
-                break;
-
-            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
-
             frameUpdates.Clear();
             frameItems.Clear();
 
+            double nextWakeupMs = totalMs;
+            bool anyDue = false;
+
             foreach (PendingPlacementItem item in items)
             {
+                if (elapsedMs >= item.AnimationDurationMs)
+                    continue;
+
+                // Skip overdue deadlines per monitor independently (supports mixed refresh rates).
+                if (elapsedMs > item.NextAnimationDeadlineMs + item.AnimationIntervalMs)
+                {
+                    int missed = (int)Math.Floor((elapsedMs - item.NextAnimationDeadlineMs) / item.AnimationIntervalMs);
+                    if (missed > 0)
+                    {
+                        skippedOverdue += missed;
+                        item.NextAnimationDeadlineMs += missed * item.AnimationIntervalMs;
+                    }
+                }
+
+                if (elapsedMs + 0.5 < item.NextAnimationDeadlineMs)
+                {
+                    nextWakeupMs = Math.Min(nextWakeupMs, item.NextAnimationDeadlineMs);
+                    continue;
+                }
+
+                anyDue = true;
+                item.NextAnimationDeadlineMs += item.AnimationIntervalMs;
+                nextWakeupMs = Math.Min(nextWakeupMs, item.NextAnimationDeadlineMs);
+
                 if (!platform.VerifyWindowIdentity(item.Request.Window))
                     continue;
 
+                double t = Math.Clamp(elapsedMs / item.AnimationDurationMs, 0.0, 1.0);
+                if (t >= 0.995)
+                    continue;
+
+                double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
                 PhysicalRect startRect = item.PreNative;
                 PhysicalRect endRect = item.NativeTarget;
 
@@ -697,6 +726,11 @@ public sealed class WindowPlacementService
                     if (consecutiveSlowFrames >= 2 && effectiveIntervalMs < 33.3)
                     {
                         effectiveIntervalMs = Math.Min(33.3, effectiveIntervalMs * 2.0);
+                        foreach (PendingPlacementItem item in items)
+                        {
+                            if (item.AnimationIntervalMs < effectiveIntervalMs)
+                                item.AnimationIntervalMs = effectiveIntervalMs;
+                        }
                         cadenceStepDowns++;
                         consecutiveSlowFrames = 0;
                     }
@@ -706,9 +740,12 @@ public sealed class WindowPlacementService
                     consecutiveSlowFrames = 0;
                 }
             }
+            else if (!anyDue && nextWakeupMs >= totalMs)
+            {
+                break;
+            }
 
-            nextDeadlineMs += effectiveIntervalMs;
-            double waitMs = Math.Min(nextDeadlineMs, totalMs) - pacer.GetElapsedMs(startTs);
+            double waitMs = Math.Min(nextWakeupMs, totalMs) - pacer.GetElapsedMs(startTs);
             if (waitMs > 0.5)
             {
                 try

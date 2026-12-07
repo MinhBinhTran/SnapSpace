@@ -2,6 +2,21 @@ using SnapSpace.Core.Geometry;
 
 namespace SnapSpace.Core.Windows;
 
+public enum DisplayOrientation
+{
+    Landscape = 0,
+    Portrait = 1,
+    LandscapeFlipped = 2,
+    PortraitFlipped = 3
+}
+
+public enum DisplayConnectorKind
+{
+    Unknown = 0,
+    Internal = 1,
+    External = 2
+}
+
 public sealed record MonitorInfo(
     string Id,
     string DeviceName,
@@ -9,7 +24,16 @@ public sealed record MonitorInfo(
     PhysicalRect MonitorBounds,
     PhysicalRect WorkArea,
     DpiScale Dpi,
-    double RefreshRateHz = 60.0);
+    double RefreshRateHz = 60.0,
+    string? StableId = null,
+    string? FriendlyName = null,
+    DisplayConnectorKind ConnectorKind = DisplayConnectorKind.Unknown,
+    DisplayOrientation Orientation = DisplayOrientation.Landscape,
+    bool IsDuplicated = false,
+    IReadOnlyList<string>? DuplicatedTargetStableIds = null)
+{
+    public string EffectiveStableId => !string.IsNullOrWhiteSpace(StableId) ? StableId : Id;
+}
 
 public readonly record struct WindowIdentity(
     long Handle,
@@ -98,7 +122,9 @@ public sealed record WindowPlacementRequest(
     PhysicalRect TargetVisibleBounds,
     string? TargetMonitorId = null,
     bool AllowRestoreMaximized = false,
-    bool AllowMoveNonResizable = false);
+    bool AllowMoveNonResizable = false,
+    bool? EnableAnimationOverride = null,
+    int? AnimationDurationMsOverride = null);
 
 public sealed record WindowPlacementOutcome(
     Guid OperationId,
