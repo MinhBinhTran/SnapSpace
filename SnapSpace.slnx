@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SnapSpace.App/SnapSpace.App.csproj" />
+    <Project Path="src/SnapSpace.Core/SnapSpace.Core.csproj" />
+    <Project Path="src/SnapSpace.Windows/SnapSpace.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SnapSpace.Core.Tests/SnapSpace.Core.Tests.csproj" />
+    <Project Path="tests/SnapSpace.Windows.Tests/SnapSpace.Windows.Tests.csproj" />
+  </Folder>
+</Solution>
