@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -9,15 +10,28 @@ namespace SnapSpace.App;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel viewModel;
+    private readonly bool smokeExitOnClose;
+    private readonly Action? onHiddenToTray;
     private HwndSource? hwndSource;
+    private bool allowExplicitClose;
 
     public MainWindow()
+        : this(new MainViewModel(), false, null)
     {
-        InitializeComponent();
-        viewModel = new MainViewModel();
-        viewModel.ThemeChanged += OnThemeChanged;
-        DataContext = viewModel;
     }
+
+    internal MainWindow(MainViewModel viewModel, bool smokeExitOnClose, Action? onHiddenToTray)
+    {
+        this.viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        this.smokeExitOnClose = smokeExitOnClose;
+        this.onHiddenToTray = onHiddenToTray;
+
+        InitializeComponent();
+        this.viewModel.ThemeChanged += OnThemeChanged;
+        DataContext = this.viewModel;
+    }
+
+    public void AllowExplicitClose() => allowExplicitClose = true;
 
     protected override void OnSourceInitialized(EventArgs e)
     {
@@ -40,9 +54,28 @@ public partial class MainWindow : Window
     {
         base.OnPreviewKeyDown(e);
         if (e.Key == Key.Escape)
-        {
             viewModel.ClearStatus();
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!allowExplicitClose && !smokeExitOnClose && viewModel.CloseToTray)
+        {
+            e.Cancel = true;
+            Hide();
+            onHiddenToTray?.Invoke();
+            return;
         }
+
+        if (smokeExitOnClose && !allowExplicitClose)
+        {
+            e.Cancel = true;
+            allowExplicitClose = true;
+            Dispatcher.BeginInvoke(() => viewModel.ExitApplicationCommand.Execute(null));
+            return;
+        }
+
+        base.OnClosing(e);
     }
 
     protected override void OnClosed(EventArgs e)
@@ -69,6 +102,9 @@ public partial class MainWindow : Window
     private void ApplyNativeChromeAppearance()
     {
         IntPtr handle = new WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero)
+            return;
+
         bool isDark = ThemeManager.ResolveIsDark(viewModel.SelectedThemeMode);
         bool useRounded = WindowState != WindowState.Maximized;
         NativeWindowAppearance.Apply(handle, isDark, useRounded);

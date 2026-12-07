@@ -57,6 +57,7 @@ internal sealed class FakeWindowPlatform : IWindowPlatform
 
     public uint CurrentProcessId { get; }
     public long ForegroundWindowHandle { get; set; } = 99999;
+    public bool SystemAnimationEnabled { get; set; } = true;
     public int MaxConcurrentOperations => maxConcurrentOperations;
 
     public void SetMonitors(params MonitorInfo[] newMonitors)
@@ -263,6 +264,8 @@ internal sealed class FakeWindowPlatform : IWindowPlatform
     }
 
     public long GetForegroundWindowHandle() => ForegroundWindowHandle;
+
+    public bool IsSystemAnimationEnabled() => SystemAnimationEnabled;
 
     private RawWindowRecord ToRecord(FakeWindowState w)
     {

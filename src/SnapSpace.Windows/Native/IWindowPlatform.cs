@@ -56,4 +56,6 @@ public interface IWindowPlatform
         out int nativeError);
 
     long GetForegroundWindowHandle();
+
+    bool IsSystemAnimationEnabled();
 }

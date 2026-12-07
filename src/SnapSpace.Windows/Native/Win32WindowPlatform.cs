@@ -290,6 +290,14 @@ public sealed class Win32WindowPlatform : IWindowPlatform
 
     public long GetForegroundWindowHandle() => NativeMethods.GetForegroundWindow().ToInt64();
 
+    public bool IsSystemAnimationEnabled()
+    {
+        if (NativeMethods.SystemParametersInfoW(NativeConstants.SpiGetClientAreaAnimation, 0, out bool enabled, 0))
+            return enabled;
+
+        return true;
+    }
+
     private RawWindowRecord? InspectWindowInternal(IntPtr hWnd, int zOrder, IntPtr shellWindow, IntPtr desktopWindow)
     {
         bool isValidHandle = NativeMethods.IsWindow(hWnd);

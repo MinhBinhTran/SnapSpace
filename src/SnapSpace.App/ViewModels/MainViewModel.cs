@@ -1,15 +1,19 @@
 using System.Collections.ObjectModel;
 using System.Windows;
+using System.Windows.Threading;
 using SnapSpace.App.Themes;
 using SnapSpace.App.Windows;
 using SnapSpace.Core;
 using SnapSpace.Core.Geometry;
 using SnapSpace.Core.Interaction;
 using SnapSpace.Core.Layouts;
+using SnapSpace.Core.Settings;
 using SnapSpace.Core.Windows;
 using SnapSpace.Windows.Engine;
 using SnapSpace.Windows.Interaction;
 using SnapSpace.Windows.Native;
+using SnapSpace.Windows.Storage;
+using SnapSpace.Windows.Integration;
 
 namespace SnapSpace.App.ViewModels;
 
@@ -48,6 +52,9 @@ internal sealed class MainViewModel : ObservableObject
     private readonly LayoutApplicationService layoutApplicationService;
     private readonly ForegroundSnapService foregroundSnapService;
     private readonly GlobalHotkeyService hotkeyService;
+    private readonly SettingsStore? settingsStore;
+    private readonly StartupRegistrationService? startupService;
+    private readonly DispatcherTimer? saveDebounceTimer;
     private DragMoveMonitorService? dragMoveMonitorService;
     private ZoneOverlayWindow? zoneOverlayWindow;
     private QuickLayoutWindow? quickLayoutWindow;
@@ -64,6 +71,13 @@ internal sealed class MainViewModel : ObservableObject
     private bool allowRestoreMaximized;
     private bool enableGlobalHotkeys = true;
     private bool enableShiftDragOverlay = true;
+    private bool closeToTray = true;
+    private bool hasShownCloseToTrayNotice;
+    private bool startWithWindows;
+    private bool startMinimizedToTray = true;
+    private bool enableAnimations = true;
+    private bool isSettingsWriteProtected;
+    private bool suppressSaveScheduling;
     private string hotkeyStatusMessage = "Phím tắt mặc định: Ctrl+Alt+Space (Quick Layout), Ctrl+Alt+Z (Hoàn tác), Ctrl+Alt+Left/Right.";
     private AppThemeMode selectedThemeMode = AppThemeMode.Dark;
     private bool isBusy;
@@ -71,19 +85,43 @@ internal sealed class MainViewModel : ObservableObject
     private StatusSeverity statusSeverity = StatusSeverity.Info;
 
     public MainViewModel()
-        : this(new Win32WindowPlatform())
+        : this(new Win32WindowPlatform(), null, null)
     {
     }
 
-    public MainViewModel(IWindowPlatform platform)
+    public MainViewModel(
+        IWindowPlatform platform,
+        SettingsStore? settingsStore = null,
+        StartupRegistrationService? startupService = null)
     {
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
+        this.settingsStore = settingsStore;
+        this.startupService = startupService;
         discoveryService = new WindowDiscoveryService(this.platform);
-        placementService = new WindowPlacementService(this.platform, discoveryService);
+        placementService = new WindowPlacementService(
+            this.platform,
+            discoveryService,
+            new WindowPlacementOptions(EnableAnimations: enableAnimations));
         layoutApplicationService = new LayoutApplicationService(placementService);
         foregroundSnapService = new ForegroundSnapService(this.platform, discoveryService, layoutApplicationService);
         hotkeyService = new GlobalHotkeyService();
         hotkeyService.HotkeyPressed += OnHotkeyPressed;
+
+        if (this.settingsStore is not null && Application.Current is not null)
+        {
+            saveDebounceTimer = new DispatcherTimer(DispatcherPriority.Background, Application.Current.Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(350)
+            };
+            saveDebounceTimer.Tick += async (_, _) =>
+            {
+                saveDebounceTimer.Stop();
+                await SaveSettingsNowAsync();
+            };
+        }
+
+        if (this.startupService is not null)
+            startWithWindows = this.startupService.IsEnabled();
 
         Monitors = new ObservableCollection<MonitorOptionItem>();
         Layouts = new ObservableCollection<LayoutPresetItemViewModel>(
@@ -104,12 +142,14 @@ internal sealed class MainViewModel : ObservableObject
         UndoCommand = new AsyncRelayCommand(UndoAsync, () => CanUndo);
         SelectLayoutsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Layouts);
         SelectSettingsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Settings);
+        ExitApplicationCommand = new RelayCommand(() => ExitRequested?.Invoke(this, EventArgs.Empty));
 
         selectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
         RefreshEnvironment();
     }
 
     public event EventHandler<AppThemeMode>? ThemeChanged;
+    public event EventHandler? ExitRequested;
 
     public ObservableCollection<MonitorOptionItem> Monitors { get; }
     public ObservableCollection<LayoutPresetItemViewModel> Layouts { get; }
@@ -124,6 +164,7 @@ internal sealed class MainViewModel : ObservableObject
     public AsyncRelayCommand UndoCommand { get; }
     public RelayCommand SelectLayoutsTabCommand { get; }
     public RelayCommand SelectSettingsTabCommand { get; }
+    public RelayCommand ExitApplicationCommand { get; }
 
     public AppTab ActiveTab
     {
@@ -167,6 +208,7 @@ internal sealed class MainViewModel : ObservableObject
             RebuildZoneAssignments();
             RecomputeCurrentPreview();
             RaiseCommandStates();
+            ScheduleSettingsSave();
         }
     }
 
@@ -182,6 +224,7 @@ internal sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(OuterGapPx));
             RecomputeAllPreviews();
             RaiseCommandStates();
+            ScheduleSettingsSave();
         }
     }
 
@@ -197,6 +240,7 @@ internal sealed class MainViewModel : ObservableObject
             OnPropertyChanged(nameof(InnerGapPx));
             RecomputeAllPreviews();
             RaiseCommandStates();
+            ScheduleSettingsSave();
         }
     }
 
@@ -238,6 +282,7 @@ internal sealed class MainViewModel : ObservableObject
                 return;
 
             RefreshWindows();
+            ScheduleSettingsSave();
         }
     }
 
@@ -250,6 +295,7 @@ internal sealed class MainViewModel : ObservableObject
                 return;
 
             ApplyHotkeyState();
+            ScheduleSettingsSave();
         }
     }
 
@@ -262,6 +308,88 @@ internal sealed class MainViewModel : ObservableObject
                 return;
 
             ApplyDragMonitorState();
+            ScheduleSettingsSave();
+        }
+    }
+
+    public bool CloseToTray
+    {
+        get => closeToTray;
+        set
+        {
+            if (!SetProperty(ref closeToTray, value))
+                return;
+
+            ScheduleSettingsSave();
+        }
+    }
+
+    public bool HasShownCloseToTrayNotice
+    {
+        get => hasShownCloseToTrayNotice;
+        private set => SetProperty(ref hasShownCloseToTrayNotice, value);
+    }
+
+    public bool StartWithWindows
+    {
+        get => startWithWindows;
+        set
+        {
+            if (!SetProperty(ref startWithWindows, value))
+                return;
+
+            if (!suppressSaveScheduling && startupService is not null)
+            {
+                try
+                {
+                    if (value)
+                    {
+                        string? exePath = Environment.ProcessPath;
+                        if (!string.IsNullOrWhiteSpace(exePath))
+                            startupService.Enable(exePath, StartMinimizedToTray);
+                    }
+                    else
+                    {
+                        startupService.Disable();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SetStatus($"Không thể cập nhật khởi động cùng Windows: {ex.Message}", StatusSeverity.Warning);
+                }
+            }
+        }
+    }
+
+    public bool StartMinimizedToTray
+    {
+        get => startMinimizedToTray;
+        set
+        {
+            if (!SetProperty(ref startMinimizedToTray, value))
+                return;
+
+            if (!suppressSaveScheduling && startupService is not null && StartWithWindows)
+            {
+                string? exePath = Environment.ProcessPath;
+                if (!string.IsNullOrWhiteSpace(exePath))
+                    startupService.Enable(exePath, value);
+            }
+
+            ScheduleSettingsSave();
+        }
+    }
+
+    public bool EnableAnimations
+    {
+        get => enableAnimations;
+        set
+        {
+            if (!SetProperty(ref enableAnimations, value))
+                return;
+
+            placementService.AnimationsEnabled = value;
+            ScheduleSettingsSave();
         }
     }
 
@@ -286,6 +414,7 @@ internal sealed class MainViewModel : ObservableObject
 
             ThemeManager.ApplyTheme(Application.Current, value);
             ThemeChanged?.Invoke(this, value);
+            ScheduleSettingsSave();
         }
     }
 
@@ -434,6 +563,98 @@ internal sealed class MainViewModel : ObservableObject
     public void ClearStatus()
     {
         SetStatus("Sẵn sàng.", StatusSeverity.Info);
+    }
+
+    public void ApplyLoadedSettings(SettingsLoadResult loadResult)
+    {
+        ArgumentNullException.ThrowIfNull(loadResult);
+        isSettingsWriteProtected = loadResult.IsWriteProtectedForNewerSchema;
+        AppSettings s = loadResult.Settings;
+
+        suppressSaveScheduling = true;
+        try
+        {
+            if (Enum.TryParse<AppThemeMode>(s.ThemeMode, true, out AppThemeMode theme))
+                SelectedThemeMode = theme;
+
+            OuterGapDip = s.OuterGapDip;
+            InnerGapDip = s.InnerGapDip;
+
+            LayoutPresetItemViewModel? layoutMatch = Layouts.FirstOrDefault(l =>
+                string.Equals(l.Id, s.SelectedLayoutId, StringComparison.OrdinalIgnoreCase));
+            if (layoutMatch is not null)
+                SelectedLayout = layoutMatch;
+
+            AllowRestoreMaximized = s.AllowRestoreMaximized;
+            CloseToTray = s.CloseToTray;
+            HasShownCloseToTrayNotice = s.HasShownCloseToTrayNotice;
+            StartMinimizedToTray = s.StartMinimizedToTray;
+            EnableAnimations = s.EnableAnimations;
+            EnableGlobalHotkeys = s.EnableGlobalHotkeys;
+            EnableShiftDragOverlay = s.EnableShiftDragOverlay;
+        }
+        finally
+        {
+            suppressSaveScheduling = false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(loadResult.WarningMessage))
+            SetStatus(loadResult.WarningMessage, StatusSeverity.Warning);
+    }
+
+    public void MarkCloseToTrayNoticeShown()
+    {
+        if (HasShownCloseToTrayNotice)
+            return;
+
+        HasShownCloseToTrayNotice = true;
+        ScheduleSettingsSave();
+    }
+
+    public async Task SaveSettingsNowAsync()
+    {
+        if (settingsStore is null || isSettingsWriteProtected)
+            return;
+
+        saveDebounceTimer?.Stop();
+        AppSettings snapshot = BuildSettingsSnapshot();
+        SettingsSaveResult saveResult = await settingsStore.SaveAsync(snapshot).ConfigureAwait(false);
+        if (!saveResult.Succeeded && !string.IsNullOrWhiteSpace(saveResult.ErrorMessage))
+        {
+            Application.Current?.Dispatcher.BeginInvoke(() =>
+                SetStatus(saveResult.ErrorMessage, StatusSeverity.Warning));
+        }
+    }
+
+    private AppSettings BuildSettingsSnapshot() =>
+        new()
+        {
+            SchemaVersion = AppSettings.CurrentSchemaVersion,
+            ThemeMode = SelectedThemeMode.ToString(),
+            OuterGapDip = OuterGapDip,
+            InnerGapDip = InnerGapDip,
+            SelectedLayoutId = SelectedLayout?.Id ?? BuiltInLayouts.Default.Id,
+            AllowRestoreMaximized = AllowRestoreMaximized,
+            CloseToTray = CloseToTray,
+            HasShownCloseToTrayNotice = HasShownCloseToTrayNotice,
+            StartMinimizedToTray = StartMinimizedToTray,
+            EnableAnimations = EnableAnimations,
+            AnimationDurationMs = 150,
+            EnableGlobalHotkeys = EnableGlobalHotkeys,
+            EnableShiftDragOverlay = EnableShiftDragOverlay,
+            Hotkeys = AppSettings.CreateDefaultHotkeys()
+        };
+
+    private void ScheduleSettingsSave()
+    {
+        if (suppressSaveScheduling || settingsStore is null || isSettingsWriteProtected)
+            return;
+
+        if (saveDebounceTimer is not null)
+        {
+            saveDebounceTimer.Stop();
+            saveDebounceTimer.Start();
+        }
     }
 
     public void InitializeInteraction(IntPtr windowHandle)

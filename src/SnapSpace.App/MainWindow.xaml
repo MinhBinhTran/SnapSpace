@@ -317,14 +317,37 @@
                     </Border>
 
                     <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="Hệ thống &amp; Vòng đời (S06)" FontSize="14.5"
+                                       FontWeight="SemiBold" Margin="0,0,0,10" />
+                            <CheckBox Content="Thu nhỏ vào khay hệ thống khi nhấn nút đóng cửa sổ"
+                                      IsChecked="{Binding CloseToTray, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"
+                                      AutomationProperties.Name="Thu nhỏ vào khay hệ thống khi đóng" />
+                            <CheckBox Content="Khởi động cùng Windows (mở ở mức quyền người dùng hiện tại)"
+                                      IsChecked="{Binding StartWithWindows, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"
+                                      AutomationProperties.Name="Khởi động cùng Windows" />
+                            <CheckBox Content="Khởi động ẩn trong khay hệ thống khi mở cùng Windows"
+                                      IsChecked="{Binding StartMinimizedToTray, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"
+                                      AutomationProperties.Name="Khởi động ẩn trong khay hệ thống" />
+                            <CheckBox Content="Bật hiệu ứng chuyển tiếp mượt (150ms, tự tắt khi Windows bật giảm chuyển động)"
+                                      IsChecked="{Binding EnableAnimations, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,12"
+                                      AutomationProperties.Name="Bật hiệu ứng chuyển tiếp mượt" />
+                            <Button Content="Thoát hoàn toàn SnapSpace" Style="{StaticResource SecondaryButtonStyle}"
+                                    Command="{Binding ExitApplicationCommand}" HorizontalAlignment="Left"
+                                    AutomationProperties.Name="Thoát hoàn toàn ứng dụng" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1" CornerRadius="10" Padding="16" Opacity="0.72">
                         <StackPanel>
                             <TextBlock Text="Tính năng các phiên tiếp theo (Chưa kích hoạt)" FontSize="14.5"
                                        FontWeight="SemiBold" Margin="0,0,0,10" />
-                            <CheckBox Content="Thu nhỏ vào khay hệ thống &amp; Khởi động cùng Windows (Đang chờ S06)"
-                                      IsEnabled="False" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,8" />
-                            <CheckBox Content="Hiệu ứng chuyển tiếp mượt 120–180ms &amp; Lưu cấu hình (Đang chờ S06)"
-                                      IsEnabled="False" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,8" />
                             <CheckBox Content="Trình chỉnh sửa bố cục tùy chỉnh (Đang chờ S07)"
                                       IsEnabled="False" Foreground="{DynamicResource MutedTextBrush}" />
                         </StackPanel>

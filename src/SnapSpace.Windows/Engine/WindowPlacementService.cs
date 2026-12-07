@@ -10,7 +10,9 @@ public sealed record WindowPlacementOptions(
     int SettleDelayMs = 35,
     int MaxSettleChecks = 3,
     int MaxVisibleDeviationPx = 1,
-    int MaxUndoDepth = 10);
+    int MaxUndoDepth = 10,
+    bool EnableAnimations = false,
+    int AnimationDurationMs = 150);
 
 public sealed class WindowPlacementService
 {
@@ -21,6 +23,7 @@ public sealed class WindowPlacementService
     private readonly WindowDiscoveryService discoveryService;
     private readonly WindowPlacementOptions options;
     private readonly SemaphoreSlim operationGate = new(1, 1);
+    private volatile bool animationsEnabled;
 
     public WindowPlacementService(
         IWindowPlatform platform,
@@ -30,12 +33,19 @@ public sealed class WindowPlacementService
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
         this.discoveryService = discoveryService ?? new WindowDiscoveryService(platform);
         this.options = options ?? new WindowPlacementOptions();
+        animationsEnabled = this.options.EnableAnimations;
         UndoHistory = new UndoHistory(this.options.MaxUndoDepth);
     }
 
     public UndoHistory UndoHistory { get; }
 
     public bool CanUndo => UndoHistory.CanUndo;
+
+    public bool AnimationsEnabled
+    {
+        get => animationsEnabled;
+        set => animationsEnabled = value;
+    }
 
     public async Task<BatchPlacementResult> ApplyBatchAsync(
         IReadOnlyList<WindowPlacementRequest> requests,
@@ -312,6 +322,18 @@ public sealed class WindowPlacementService
                 stateModified: stateModified), stateModified ? snapshot : null);
         }
 
+        if (animationsEnabled
+            && platform.IsSystemAnimationEnabled()
+            && candidate.IsResizable
+            && candidate.VisualState == WindowVisualState.Normal
+            && string.Equals(current.MonitorId, targetMonitor.Id, StringComparison.OrdinalIgnoreCase)
+            && preNative.IsValid
+            && preNative != nativeTarget)
+        {
+            await AnimateTransitionAsync(request.Window.Handle, preNative, nativeTarget, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         if (!platform.TrySetWindowPos(request.Window.Handle, nativeTarget, PlacementFlags, out int setPosError))
         {
             PlacementReasonCode reason = setPosError == NativeConstants.ErrorAccessDenied
@@ -509,6 +531,50 @@ public sealed class WindowPlacementService
         }
 
         return (lastNative, lastVisible, lastDwm);
+    }
+
+    private async Task AnimateTransitionAsync(
+        long handle,
+        PhysicalRect startRect,
+        PhysicalRect endRect,
+        CancellationToken cancellationToken)
+    {
+        const int steps = 6;
+        int totalMs = Math.Clamp(options.AnimationDurationMs, 120, 180);
+        int stepDelayMs = Math.Max(12, totalMs / steps);
+        long startTick = Environment.TickCount64;
+
+        for (int i = 1; i < steps; i++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return;
+
+            if (Environment.TickCount64 - startTick >= totalMs)
+                return;
+
+            double t = (double)i / steps;
+            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
+
+            int left = startRect.Left + (int)Math.Round((endRect.Left - startRect.Left) * eased);
+            int top = startRect.Top + (int)Math.Round((endRect.Top - startRect.Top) * eased);
+            int right = startRect.Right + (int)Math.Round((endRect.Right - startRect.Right) * eased);
+            int bottom = startRect.Bottom + (int)Math.Round((endRect.Bottom - startRect.Bottom) * eased);
+
+            if (PhysicalRect.TryFromLocationAndSize(left, top, right - left, bottom - top, out PhysicalRect frameRect))
+            {
+                if (!platform.TrySetWindowPos(handle, frameRect, PlacementFlags, out _))
+                    return;
+            }
+
+            try
+            {
+                await Task.Delay(stepDelayMs, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
     }
 
     private static PlacementReasonCode MapSkipReason(WindowSkipReason reason) =>
