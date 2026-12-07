@@ -103,9 +103,25 @@
                         </WrapPanel>
                     </Border>
 
-                    <!-- Layout Gallery (9 built-ins) -->
-                    <TextBlock Text="Thư viện bố cục" FontSize="15" FontWeight="SemiBold"
-                               AutomationProperties.HeadingLevel="Level2" Margin="0,0,0,10" />
+                    <!-- Layout Gallery (Built-in + Custom Presets) -->
+                    <DockPanel Margin="0,0,0,10" LastChildFill="False">
+                        <TextBlock Text="Thư viện bố cục" FontSize="15" FontWeight="SemiBold"
+                                   AutomationProperties.HeadingLevel="Level2" VerticalAlignment="Center" />
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="+ Tạo mới" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5"
+                                    Command="{Binding CreateCustomLayoutCommand}" Margin="0,0,6,0"
+                                    AutomationProperties.Name="Tạo bố cục tùy chỉnh mới" />
+                            <Button Content="Nhân bản" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5"
+                                    Command="{Binding DuplicateLayoutCommand}" Margin="0,0,6,0"
+                                    AutomationProperties.Name="Nhân bản bố cục đang chọn" />
+                            <Button Content="Sửa" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5"
+                                    Command="{Binding EditCustomLayoutCommand}" Margin="0,0,6,0"
+                                    AutomationProperties.Name="Chỉnh sửa bố cục tùy chỉnh đang chọn" />
+                            <Button Content="Xóa" Style="{StaticResource SecondaryButtonStyle}" Padding="10,5"
+                                    Command="{Binding DeleteCustomLayoutCommand}"
+                                    AutomationProperties.Name="Xóa bố cục tùy chỉnh đang chọn" />
+                        </StackPanel>
+                    </DockPanel>
 
                     <ListBox ItemsSource="{Binding Layouts}" SelectedItem="{Binding SelectedLayout}"
                              Background="Transparent" BorderThickness="0" Padding="0" Margin="0,0,0,18"
@@ -340,16 +356,6 @@
                             <Button Content="Thoát hoàn toàn SnapSpace" Style="{StaticResource SecondaryButtonStyle}"
                                     Command="{Binding ExitApplicationCommand}" HorizontalAlignment="Left"
                                     AutomationProperties.Name="Thoát hoàn toàn ứng dụng" />
-                        </StackPanel>
-                    </Border>
-
-                    <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
-                            BorderThickness="1" CornerRadius="10" Padding="16" Opacity="0.72">
-                        <StackPanel>
-                            <TextBlock Text="Tính năng các phiên tiếp theo (Chưa kích hoạt)" FontSize="14.5"
-                                       FontWeight="SemiBold" Margin="0,0,0,10" />
-                            <CheckBox Content="Trình chỉnh sửa bố cục tùy chỉnh (Đang chờ S07)"
-                                      IsEnabled="False" Foreground="{DynamicResource MutedTextBrush}" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
