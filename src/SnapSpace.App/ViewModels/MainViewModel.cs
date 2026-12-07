@@ -76,6 +76,7 @@ internal sealed class MainViewModel : ObservableObject
     private bool startWithWindows;
     private bool startMinimizedToTray = true;
     private bool enableAnimations = true;
+    private readonly Dictionary<string, string> preferredLayoutByMonitor = new(StringComparer.OrdinalIgnoreCase);
     private bool isSettingsWriteProtected;
     private bool suppressSaveScheduling;
     private string hotkeyStatusMessage = "Phím tắt mặc định: Ctrl+Alt+Space (Quick Layout), Ctrl+Alt+Z (Hoàn tác), Ctrl+Alt+Left/Right.";
@@ -143,6 +144,10 @@ internal sealed class MainViewModel : ObservableObject
         SelectLayoutsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Layouts);
         SelectSettingsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Settings);
         ExitApplicationCommand = new RelayCommand(() => ExitRequested?.Invoke(this, EventArgs.Empty));
+        CreateCustomLayoutCommand = new RelayCommand(OpenCreateCustomLayoutDialog, () => !IsBusy && SelectedMonitor is not null);
+        DuplicateLayoutCommand = new RelayCommand(DuplicateSelectedLayout, () => !IsBusy && SelectedLayout is not null);
+        EditCustomLayoutCommand = new RelayCommand(OpenEditCustomLayoutDialog, () => CanEditSelectedLayout);
+        DeleteCustomLayoutCommand = new RelayCommand(ConfirmAndDeleteSelectedCustomLayout, () => CanDeleteSelectedLayout);
 
         selectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
         RefreshEnvironment();
@@ -165,6 +170,13 @@ internal sealed class MainViewModel : ObservableObject
     public RelayCommand SelectLayoutsTabCommand { get; }
     public RelayCommand SelectSettingsTabCommand { get; }
     public RelayCommand ExitApplicationCommand { get; }
+    public RelayCommand CreateCustomLayoutCommand { get; }
+    public RelayCommand DuplicateLayoutCommand { get; }
+    public RelayCommand EditCustomLayoutCommand { get; }
+    public RelayCommand DeleteCustomLayoutCommand { get; }
+
+    public bool CanEditSelectedLayout => !IsBusy && SelectedLayout is { Definition.IsBuiltIn: false };
+    public bool CanDeleteSelectedLayout => CanEditSelectedLayout;
 
     public AppTab ActiveTab
     {
@@ -190,6 +202,24 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref selectedMonitor, value))
                 return;
 
+            if (value is not null && !suppressSaveScheduling)
+            {
+                string preferredId = LayoutPresetManager.ResolvePreferredLayoutId(
+                    value.Monitor.Id,
+                    preferredLayoutByMonitor,
+                    Layouts.Select(l => l.Definition).ToArray(),
+                    SelectedLayout?.Id);
+
+                LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
+                    string.Equals(l.Id, preferredId, StringComparison.OrdinalIgnoreCase));
+                if (match is not null && !ReferenceEquals(match, SelectedLayout))
+                {
+                    selectedLayout = match;
+                    OnPropertyChanged(nameof(SelectedLayout));
+                    RebuildZoneAssignments();
+                }
+            }
+
             RecomputeAllPreviews();
             OnPropertyChanged(nameof(OuterGapPx));
             OnPropertyChanged(nameof(InnerGapPx));
@@ -204,6 +234,9 @@ internal sealed class MainViewModel : ObservableObject
         {
             if (!SetProperty(ref selectedLayout, value))
                 return;
+
+            if (value is not null && SelectedMonitor is not null && !suppressSaveScheduling)
+                preferredLayoutByMonitor[SelectedMonitor.Monitor.Id] = value.Id;
 
             RebuildZoneAssignments();
             RecomputeCurrentPreview();
@@ -574,16 +607,39 @@ internal sealed class MainViewModel : ObservableObject
         suppressSaveScheduling = true;
         try
         {
+            // Restore built-ins first, then append valid custom presets.
+            Layouts.Clear();
+            foreach (LayoutDefinition builtIn in BuiltInLayouts.All)
+                Layouts.Add(new LayoutPresetItemViewModel(builtIn));
+
+            (IReadOnlyList<LayoutDefinition> customPresets, IReadOnlyList<string> presetWarnings) =
+                LayoutPresetManager.LoadCustomPresets(s.CustomLayouts);
+            foreach (LayoutDefinition custom in customPresets)
+                Layouts.Add(new LayoutPresetItemViewModel(custom));
+
+            preferredLayoutByMonitor.Clear();
+            foreach ((string monId, string layId) in s.PreferredLayoutByMonitor)
+                preferredLayoutByMonitor[monId] = layId;
+
             if (Enum.TryParse<AppThemeMode>(s.ThemeMode, true, out AppThemeMode theme))
                 SelectedThemeMode = theme;
 
             OuterGapDip = s.OuterGapDip;
             InnerGapDip = s.InnerGapDip;
 
+            string initialLayoutId = SelectedMonitor is not null
+                ? LayoutPresetManager.ResolvePreferredLayoutId(
+                    SelectedMonitor.Monitor.Id,
+                    preferredLayoutByMonitor,
+                    Layouts.Select(l => l.Definition).ToArray(),
+                    s.SelectedLayoutId)
+                : s.SelectedLayoutId;
+
             LayoutPresetItemViewModel? layoutMatch = Layouts.FirstOrDefault(l =>
-                string.Equals(l.Id, s.SelectedLayoutId, StringComparison.OrdinalIgnoreCase));
-            if (layoutMatch is not null)
-                SelectedLayout = layoutMatch;
+                string.Equals(l.Id, initialLayoutId, StringComparison.OrdinalIgnoreCase))
+                ?? Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id)
+                ?? Layouts[0];
+            SelectedLayout = layoutMatch;
 
             AllowRestoreMaximized = s.AllowRestoreMaximized;
             CloseToTray = s.CloseToTray;
@@ -592,11 +648,17 @@ internal sealed class MainViewModel : ObservableObject
             EnableAnimations = s.EnableAnimations;
             EnableGlobalHotkeys = s.EnableGlobalHotkeys;
             EnableShiftDragOverlay = s.EnableShiftDragOverlay;
+
+            if (presetWarnings.Count > 0 && string.IsNullOrWhiteSpace(loadResult.WarningMessage))
+                SetStatus($"Một số bố cục tùy chỉnh bị lỗi đã được bỏ qua ({presetWarnings.Count}).", StatusSeverity.Warning);
         }
         finally
         {
             suppressSaveScheduling = false;
         }
+
+        RecomputeAllPreviews();
+        RaiseCommandStates();
 
         if (!string.IsNullOrWhiteSpace(loadResult.WarningMessage))
             SetStatus(loadResult.WarningMessage, StatusSeverity.Warning);
@@ -642,8 +704,126 @@ internal sealed class MainViewModel : ObservableObject
             AnimationDurationMs = 150,
             EnableGlobalHotkeys = EnableGlobalHotkeys,
             EnableShiftDragOverlay = EnableShiftDragOverlay,
-            Hotkeys = AppSettings.CreateDefaultHotkeys()
+            Hotkeys = AppSettings.CreateDefaultHotkeys(),
+            PreferredLayoutByMonitor = new Dictionary<string, string>(preferredLayoutByMonitor, StringComparer.OrdinalIgnoreCase),
+            CustomLayouts = Layouts
+                .Where(l => !l.Definition.IsBuiltIn)
+                .Select(l => LayoutPresetManager.ToDto(l.Definition))
+                .ToList()
         };
+
+    public void AddOrUpdateCustomLayout(LayoutDefinition definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        if (definition.IsBuiltIn)
+            throw new InvalidOperationException("Cannot overwrite a built-in layout.");
+
+        int existingIdx = -1;
+        for (int i = 0; i < Layouts.Count; i++)
+        {
+            if (string.Equals(Layouts[i].Id, definition.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        var item = new LayoutPresetItemViewModel(definition);
+        if (existingIdx >= 0)
+            Layouts[existingIdx] = item;
+        else
+            Layouts.Add(item);
+
+        SelectedLayout = item;
+        RecomputeAllPreviews();
+        ScheduleSettingsSave();
+        SetStatus($"Đã lưu bố cục tùy chỉnh \"{definition.Name}\".", StatusSeverity.Success);
+    }
+
+    public void DuplicateSelectedLayout()
+    {
+        if (SelectedLayout is null)
+            return;
+
+        LayoutDefinition copy = LayoutPresetManager.Duplicate(
+            SelectedLayout.Definition,
+            Layouts.Select(l => l.Definition));
+        AddOrUpdateCustomLayout(copy);
+    }
+
+    public bool DeleteSelectedCustomLayout()
+    {
+        if (SelectedLayout is null || SelectedLayout.Definition.IsBuiltIn)
+            return false;
+
+        string removedId = SelectedLayout.Id;
+        string removedName = SelectedLayout.Name;
+        Layouts.Remove(SelectedLayout);
+
+        foreach (string key in preferredLayoutByMonitor
+            .Where(kvp => string.Equals(kvp.Value, removedId, StringComparison.OrdinalIgnoreCase))
+            .Select(kvp => kvp.Key)
+            .ToArray())
+        {
+            preferredLayoutByMonitor.Remove(key);
+        }
+
+        SelectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
+        RecomputeAllPreviews();
+        ScheduleSettingsSave();
+        SetStatus($"Đã xóa bố cục \"{removedName}\".", StatusSeverity.Info);
+        return true;
+    }
+
+    private void OpenCreateCustomLayoutDialog()
+    {
+        if (SelectedMonitor is null)
+            return;
+
+        var dialog = new CustomLayoutEditorWindow(
+            SelectedMonitor.Monitor,
+            new GapSettings(OuterGapDip, InnerGapDip),
+            SelectedThemeMode)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+
+        if (dialog.ShowDialog() == true && dialog.ResultDefinition is not null)
+            AddOrUpdateCustomLayout(dialog.ResultDefinition);
+    }
+
+    private void OpenEditCustomLayoutDialog()
+    {
+        if (SelectedMonitor is null || SelectedLayout is null || SelectedLayout.Definition.IsBuiltIn)
+            return;
+
+        var dialog = new CustomLayoutEditorWindow(
+            SelectedMonitor.Monitor,
+            new GapSettings(OuterGapDip, InnerGapDip),
+            SelectedThemeMode,
+            SelectedLayout.Definition)
+        {
+            Owner = Application.Current?.MainWindow
+        };
+
+        if (dialog.ShowDialog() == true && dialog.ResultDefinition is not null)
+            AddOrUpdateCustomLayout(dialog.ResultDefinition);
+    }
+
+    private void ConfirmAndDeleteSelectedCustomLayout()
+    {
+        if (SelectedLayout is null || SelectedLayout.Definition.IsBuiltIn)
+            return;
+
+        MessageBoxResult confirm = MessageBox.Show(
+            $"Bạn có chắc muốn xóa bố cục tùy chỉnh \"{SelectedLayout.Name}\"?",
+            "Xác nhận xóa bố cục",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (confirm == MessageBoxResult.Yes)
+            DeleteSelectedCustomLayout();
+    }
 
     private void ScheduleSettingsSave()
     {
@@ -1036,10 +1216,16 @@ internal sealed class MainViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(CanApply));
         OnPropertyChanged(nameof(CanUndo));
+        OnPropertyChanged(nameof(CanEditSelectedLayout));
+        OnPropertyChanged(nameof(CanDeleteSelectedLayout));
         RefreshCommand.RaiseCanExecuteChanged();
         AutoAssignCommand.RaiseCanExecuteChanged();
         ResetGapsCommand.RaiseCanExecuteChanged();
         ApplyCommand.RaiseCanExecuteChanged();
         UndoCommand.RaiseCanExecuteChanged();
+        CreateCustomLayoutCommand.RaiseCanExecuteChanged();
+        DuplicateLayoutCommand.RaiseCanExecuteChanged();
+        EditCustomLayoutCommand.RaiseCanExecuteChanged();
+        DeleteCustomLayoutCommand.RaiseCanExecuteChanged();
     }
 }
