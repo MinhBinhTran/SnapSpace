@@ -285,12 +285,42 @@
                     </Border>
 
                     <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="Tương tác nhanh &amp; Phím tắt (S05)" FontSize="14.5"
+                                       FontWeight="SemiBold" Margin="0,0,0,10" />
+                            <CheckBox Content="Bật phím tắt toàn cục (Quick Layout, Hoàn tác, Đưa cửa sổ trái/phải)"
+                                      IsChecked="{Binding EnableGlobalHotkeys, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,8"
+                                      AutomationProperties.Name="Bật phím tắt toàn cục" />
+                            <CheckBox Content="Giữ Shift khi kéo cửa sổ để hiện vùng thả (giữ nguyên Windows Snap khi kéo thường)"
+                                      IsChecked="{Binding EnableShiftDragOverlay, Mode=TwoWay}"
+                                      Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10"
+                                      AutomationProperties.Name="Bật Shift kéo để hiện vùng thả" />
+                            <TextBlock Text="{Binding HotkeyStatusMessage}" FontSize="12"
+                                       Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,8" />
+                            <WrapPanel Orientation="Horizontal">
+                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
+                                    <TextBlock FontSize="12"><Run Text="Quick Layout: " /><Run Text="{Binding QuickLayoutHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
+                                </Border>
+                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
+                                    <TextBlock FontSize="12"><Run Text="Hoàn tác: " /><Run Text="{Binding UndoHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
+                                </Border>
+                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
+                                    <TextBlock FontSize="12"><Run Text="Vùng trái: " /><Run Text="{Binding SnapLeftHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
+                                </Border>
+                                <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="6" Padding="8,4" Margin="0,0,8,6">
+                                    <TextBlock FontSize="12"><Run Text="Vùng phải: " /><Run Text="{Binding SnapRightHotkeyDisplay, Mode=OneWay}" FontWeight="SemiBold" /></TextBlock>
+                                </Border>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1" CornerRadius="10" Padding="16" Opacity="0.72">
                         <StackPanel>
                             <TextBlock Text="Tính năng các phiên tiếp theo (Chưa kích hoạt)" FontSize="14.5"
                                        FontWeight="SemiBold" Margin="0,0,0,10" />
-                            <CheckBox Content="Phím tắt toàn cục &amp; Shift-kéo thả vào vùng (Đang chờ S05)"
-                                      IsEnabled="False" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,8" />
                             <CheckBox Content="Thu nhỏ vào khay hệ thống &amp; Khởi động cùng Windows (Đang chờ S06)"
                                       IsEnabled="False" Foreground="{DynamicResource MutedTextBrush}" Margin="0,0,0,8" />
                             <CheckBox Content="Hiệu ứng chuyển tiếp mượt 120–180ms &amp; Lưu cấu hình (Đang chờ S06)"

@@ -82,9 +82,25 @@ internal static class NativeConstants
     public const long WsMaximizeBox = 0x0001_0000L;
 
     public const long WsExToolWindow = 0x0000_0080L;
+    public const long WsExTransparent = 0x0000_0020L;
     public const long WsExAppWindow = 0x0004_0000L;
+    public const long WsExNoActivate = 0x0800_0000L;
 
     public const uint GwOwner = 4;
+
+    public const int WmHotkey = 0x0312;
+
+    public const uint EventSystemMoveSizeStart = 0x000A;
+    public const uint EventSystemMoveSizeEnd = 0x000B;
+    public const uint EventObjectDestroy = 0x8001;
+    public const uint WinEventOutOfContext = 0x0000;
+    public const uint WinEventSkipOwnProcess = 0x0002;
+
+    public const int VkShift = 0x10;
+    public const int VkEscape = 0x1B;
+
+    public const uint SpiGetClientAreaAnimation = 0x1042;
+    public const int ErrorHotkeyAlreadyRegistered = 1409;
 
     public const uint SwShowNormal = 1;
     public const uint SwShowMinimized = 2;
