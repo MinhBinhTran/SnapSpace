@@ -1,0 +1,85 @@
+<Window x:Class="SnapSpace.App.Windows.QuickLayoutWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:SnapSpace.App.Controls"
+        Title="SnapSpace Quick Layout" Width="540" SizeToContent="Height"
+        WindowStyle="None" ResizeMode="NoResize" Topmost="True"
+        ShowInTaskbar="False" WindowStartupLocation="CenterScreen"
+        Background="Transparent" AllowsTransparency="True"
+        FontFamily="Segoe UI" Language="vi-VN">
+    <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource AccentBrush}"
+            BorderThickness="1.5" CornerRadius="12" Padding="18">
+        <StackPanel>
+            <DockPanel Margin="0,0,0,12">
+                <TextBlock Text="Quick Layout" FontSize="17" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextBrush}" />
+                <TextBlock DockPanel.Dock="Right" Text="Phím 1–9 · Enter: Áp dụng · Esc: Đóng"
+                           FontSize="12" Foreground="{DynamicResource MutedTextBrush}"
+                           VerticalAlignment="Center" HorizontalAlignment="Right" />
+            </DockPanel>
+
+            <ListBox x:Name="LayoutListBox" Background="Transparent" BorderThickness="0"
+                     SelectionChanged="OnSelectionChanged" MouseDoubleClick="OnListDoubleClick"
+                     AutomationProperties.Name="Chọn nhanh bố cục">
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <UniformGrid Columns="3" />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Margin" Value="4" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Cursor" Value="Hand" />
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListBoxItem">
+                                    <Border x:Name="Card" Padding="8" CornerRadius="8"
+                                            Background="{DynamicResource SurfaceBrush}"
+                                            BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                                        <ContentPresenter />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="Card" Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+                                            <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                            <Setter TargetName="Card" Property="BorderThickness" Value="1.5" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel>
+                            <controls:LayoutPreviewControl Height="54" ShowLabels="False"
+                                                             Layout="{Binding PreviewLayout}"
+                                                             SurfaceBrush="{DynamicResource WindowBrush}"
+                                                             ZoneFillBrush="{DynamicResource ZoneFillBrush}"
+                                                             ZoneActiveFillBrush="{DynamicResource ZoneActiveFillBrush}"
+                                                             ZoneBorderBrush="{DynamicResource BorderBrush}"
+                                                             AccentBrush="{DynamicResource AccentBrush}"
+                                                             TextBrush="{DynamicResource TextBrush}" />
+                            <TextBlock Text="{Binding Name}" Margin="0,6,0,0" FontSize="12"
+                                       FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"
+                                       TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+
+            <DockPanel Margin="0,14,0,0">
+                <Button Content="Hoàn tác" Style="{StaticResource SecondaryButtonStyle}"
+                        Click="OnUndoClicked" DockPanel.Dock="Left" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
+                    <Button Content="Đóng (Esc)" Style="{StaticResource SecondaryButtonStyle}"
+                            Click="OnCancelClicked" Margin="0,0,8,0" />
+                    <Button Content="Áp dụng (Enter)" Style="{StaticResource PrimaryButtonStyle}"
+                            Click="OnApplyClicked" />
+                </StackPanel>
+            </DockPanel>
+        </StackPanel>
+    </Border>
+</Window>

@@ -1,0 +1,25 @@
+<Window x:Class="SnapSpace.App.Windows.ZoneOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:SnapSpace.App.Controls"
+        Title="SnapSpace Zone Overlay"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False"
+        IsHitTestVisible="False" ResizeMode="NoResize">
+    <Grid>
+        <controls:LayoutPreviewControl x:Name="PreviewControl"
+                                         ShowLabels="True"
+                                         SurfaceBrush="#260E1320"
+                                         ZoneFillBrush="#441E2740"
+                                         ZoneActiveFillBrush="#88849BFF"
+                                         ZoneBorderBrush="#88586796"
+                                         AccentBrush="{DynamicResource AccentBrush}"
+                                         TextBrush="{DynamicResource TextBrush}" />
+        <Border VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,24"
+                Padding="14,7" CornerRadius="16" Background="#CC12151D"
+                BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1">
+            <TextBlock Text="Thả chuột để đặt vào vùng · Nhả Shift hoặc nhấn Esc để hủy"
+                       Foreground="{DynamicResource TextBrush}" FontSize="12.5" FontWeight="SemiBold" />
+        </Border>
+    </Grid>
+</Window>
