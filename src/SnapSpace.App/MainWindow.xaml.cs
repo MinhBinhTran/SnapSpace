@@ -33,6 +33,7 @@ public partial class MainWindow : Window
 
         InitializeComponent();
         this.viewModel.ThemeChanged += OnThemeChanged;
+        this.viewModel.PropertyChanged += OnViewModelPropertyChanged;
         DataContext = this.viewModel;
     }
 
@@ -91,6 +92,7 @@ public partial class MainWindow : Window
         hwndSource = null;
 
         viewModel.DisposeInteraction();
+        viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         viewModel.ThemeChanged -= OnThemeChanged;
         base.OnClosed(e);
     }
@@ -143,6 +145,12 @@ public partial class MainWindow : Window
             viewModel.OnDisplayTopologyChanged();
 
         return IntPtr.Zero;
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (string.Equals(e.PropertyName, nameof(MainViewModel.ActiveTab), StringComparison.Ordinal))
+            MainScrollViewer.ScrollToVerticalOffset(0);
     }
 
     private void OnThemeChanged(object? sender, AppThemeMode mode) => ApplyNativeChromeAppearance();

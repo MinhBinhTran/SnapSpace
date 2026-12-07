@@ -58,6 +58,36 @@ internal sealed class FakeWindowPlatform : IWindowPlatform
     public uint CurrentProcessId { get; }
     public long ForegroundWindowHandle { get; set; } = 99999;
     public bool SystemAnimationEnabled { get; set; } = true;
+    public int InvalidateMonitorCacheCalls { get; private set; }
+    public int BatchSetWindowPosCalls { get; private set; }
+    public bool SimulateBatchFailure { get; set; }
+
+    public bool VerifyWindowIdentity(WindowIdentity expected) =>
+        windows.TryGetValue(expected.Handle, out FakeWindowState? w)
+        && w.IsValidHandle
+        && w.Identity.Matches(expected);
+
+    public bool TrySetWindowPosBatch(
+        IReadOnlyList<(long Handle, PhysicalRect NativeRect, SetWindowPosFlags Flags)> updates,
+        out int nativeError)
+    {
+        BatchSetWindowPosCalls++;
+        if (SimulateBatchFailure)
+        {
+            nativeError = 5;
+            return false;
+        }
+
+        nativeError = 0;
+        foreach ((long handle, PhysicalRect rect, SetWindowPosFlags flags) in updates)
+        {
+            if (!TrySetWindowPos(handle, rect, flags, out nativeError))
+                return false;
+        }
+        return true;
+    }
+
+    public void InvalidateMonitorCache() => InvalidateMonitorCacheCalls++;
     public int MaxConcurrentOperations => maxConcurrentOperations;
 
     public void SetMonitors(params MonitorInfo[] newMonitors)

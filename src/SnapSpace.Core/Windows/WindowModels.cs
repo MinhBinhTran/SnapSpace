@@ -8,7 +8,8 @@ public sealed record MonitorInfo(
     bool IsPrimary,
     PhysicalRect MonitorBounds,
     PhysicalRect WorkArea,
-    DpiScale Dpi);
+    DpiScale Dpi,
+    double RefreshRateHz = 60.0);
 
 public readonly record struct WindowIdentity(
     long Handle,

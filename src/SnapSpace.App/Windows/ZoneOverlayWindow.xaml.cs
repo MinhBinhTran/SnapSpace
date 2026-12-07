@@ -16,6 +16,11 @@ public partial class ZoneOverlayWindow : Window
     private const uint SwpShowWindow = 0x0040;
     private static readonly IntPtr HwndTopMost = new(-1);
 
+    private PhysicalRect lastWorkArea;
+    private ComputedLayout? lastLayout;
+    private int? lastHoveredZoneIndex;
+    private bool isOverlayVisible;
+
     public ZoneOverlayWindow()
     {
         InitializeComponent();
@@ -23,29 +28,51 @@ public partial class ZoneOverlayWindow : Window
 
     public void ShowOverlay(PhysicalRect workArea, ComputedLayout layout, int? hoveredZoneIndex)
     {
-        PreviewControl.Layout = layout;
-        PreviewControl.HighlightedZoneIndex = hoveredZoneIndex;
+        if (!ReferenceEquals(lastLayout, layout))
+        {
+            PreviewControl.Layout = layout;
+            lastLayout = layout;
+        }
 
+        if (lastHoveredZoneIndex != hoveredZoneIndex)
+        {
+            PreviewControl.HighlightedZoneIndex = hoveredZoneIndex;
+            lastHoveredZoneIndex = hoveredZoneIndex;
+        }
+
+        bool boundsChanged = !isOverlayVisible || workArea != lastWorkArea;
         if (!IsVisible)
             Show();
 
-        IntPtr handle = new WindowInteropHelper(this).Handle;
-        if (handle != IntPtr.Zero)
+        if (boundsChanged)
         {
-            SetWindowPos(
-                handle,
-                HwndTopMost,
-                workArea.Left,
-                workArea.Top,
-                workArea.Width,
-                workArea.Height,
-                SwpNoActivate | SwpShowWindow);
+            IntPtr handle = new WindowInteropHelper(this).Handle;
+            if (handle != IntPtr.Zero)
+            {
+                SetWindowPos(
+                    handle,
+                    HwndTopMost,
+                    workArea.Left,
+                    workArea.Top,
+                    workArea.Width,
+                    workArea.Height,
+                    SwpNoActivate | SwpShowWindow);
+            }
+
+            lastWorkArea = workArea;
+            isOverlayVisible = true;
         }
     }
 
     public void HideOverlay()
     {
-        PreviewControl.HighlightedZoneIndex = null;
+        if (lastHoveredZoneIndex is not null)
+        {
+            PreviewControl.HighlightedZoneIndex = null;
+            lastHoveredZoneIndex = null;
+        }
+
+        isOverlayVisible = false;
         if (IsVisible)
             Hide();
     }

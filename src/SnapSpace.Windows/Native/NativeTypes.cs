@@ -125,4 +125,120 @@ internal static class NativeConstants
     public const int TokenElevation = 20;
 
     public const int ErrorAccessDenied = 5;
+
+    public const int EnumCurrentSettings = -1;
+    public const uint QdcOnlyActivePaths = 0x00000002;
+    public const int DisplayConfigDeviceInfoGetSourceName = 1;
+
+    public const uint CreateWaitableTimerManualReset = 0x00000001;
+    public const uint CreateWaitableTimerHighResolution = 0x00000002;
+    public const uint TimerAllAccess = 0x001F0003;
+    public const uint WaitObject0 = 0x00000000;
+    public const uint Infinite = 0xFFFFFFFF;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal unsafe struct DEVMODEW
+{
+    public fixed char dmDeviceName[32];
+    public ushort dmSpecVersion;
+    public ushort dmDriverVersion;
+    public ushort dmSize;
+    public ushort dmDriverExtra;
+    public uint dmFields;
+    public int dmPositionX;
+    public int dmPositionY;
+    public uint dmDisplayOrientation;
+    public uint dmDisplayFixedOutput;
+    public short dmColor;
+    public short dmDuplex;
+    public short dmYResolution;
+    public short dmTTOption;
+    public short dmCollate;
+    public fixed char dmFormName[32];
+    public ushort dmLogPixels;
+    public uint dmBitsPerPel;
+    public uint dmPelsWidth;
+    public uint dmPelsHeight;
+    public uint dmDisplayFlags;
+    public uint dmDisplayFrequency;
+    public uint dmICMMethod;
+    public uint dmICMIntent;
+    public uint dmMediaType;
+    public uint dmDitherType;
+    public uint dmReserved1;
+    public uint dmReserved2;
+    public uint dmPanningWidth;
+    public uint dmPanningHeight;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct LUID
+{
+    public uint LowPart;
+    public int HighPart;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DISPLAYCONFIG_RATIONAL
+{
+    public uint Numerator;
+    public uint Denominator;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DISPLAYCONFIG_PATH_SOURCE_INFO
+{
+    public LUID AdapterId;
+    public uint Id;
+    public uint ModeInfoIdx;
+    public uint StatusFlags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DISPLAYCONFIG_PATH_TARGET_INFO
+{
+    public LUID AdapterId;
+    public uint Id;
+    public uint ModeInfoIdx;
+    public uint OutputTechnology;
+    public uint Rotation;
+    public uint Scaling;
+    public DISPLAYCONFIG_RATIONAL RefreshRate;
+    public uint ScanLineOrdering;
+    public int TargetAvailable;
+    public uint StatusFlags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DISPLAYCONFIG_PATH_INFO
+{
+    public DISPLAYCONFIG_PATH_SOURCE_INFO SourceInfo;
+    public DISPLAYCONFIG_PATH_TARGET_INFO TargetInfo;
+    public uint Flags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DISPLAYCONFIG_MODE_INFO
+{
+    public uint InfoType;
+    public uint Id;
+    public LUID AdapterId;
+    public fixed byte Data[48];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct DISPLAYCONFIG_DEVICE_INFO_HEADER
+{
+    public int Type;
+    public uint Size;
+    public LUID AdapterId;
+    public uint Id;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal unsafe struct DISPLAYCONFIG_SOURCE_DEVICE_NAME
+{
+    public DISPLAYCONFIG_DEVICE_INFO_HEADER Header;
+    public fixed char ViewGdiDeviceName[32];
 }

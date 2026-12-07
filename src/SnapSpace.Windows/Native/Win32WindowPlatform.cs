@@ -8,6 +8,8 @@ public sealed class Win32WindowPlatform : IWindowPlatform
 {
     private readonly uint excludedProcessId;
     private readonly bool isCurrentProcessElevated;
+    private readonly object refreshRateCacheLock = new();
+    private Dictionary<string, double> refreshRateCache = new(StringComparer.OrdinalIgnoreCase);
 
     public Win32WindowPlatform(uint? excludedProcessId = null)
     {
@@ -298,6 +300,111 @@ public sealed class Win32WindowPlatform : IWindowPlatform
         return true;
     }
 
+    public bool VerifyWindowIdentity(WindowIdentity expected)
+    {
+        if (expected.Handle == 0)
+            return false;
+
+        var hWnd = new IntPtr(expected.Handle);
+        if (!NativeMethods.IsWindow(hWnd))
+            return false;
+
+        uint threadId = NativeMethods.GetWindowThreadProcessId(hWnd, out uint processId);
+        if (processId == 0 || processId != expected.ProcessId || threadId != expected.ThreadId)
+            return false;
+
+        if (expected.ProcessCreationTimeUtcFileTime is long expectedCreationTime)
+        {
+            if (processId == (uint)Environment.ProcessId)
+            {
+                using var currentProcess = System.Diagnostics.Process.GetCurrentProcess();
+                return currentProcess.StartTime.ToUniversalTime().ToFileTimeUtc() == expectedCreationTime;
+            }
+
+            IntPtr hProcess = NativeMethods.OpenProcess(NativeConstants.ProcessQueryLimitedInformation, false, processId);
+            if (hProcess == IntPtr.Zero)
+                return false;
+
+            try
+            {
+                if (!NativeMethods.GetProcessTimes(hProcess, out FILETIME created, out _, out _, out _))
+                    return false;
+                if (created.ToInt64() != expectedCreationTime)
+                    return false;
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(hProcess);
+            }
+        }
+
+        return true;
+    }
+
+    public bool TrySetWindowPosBatch(
+        IReadOnlyList<(long Handle, PhysicalRect NativeRect, SetWindowPosFlags Flags)> updates,
+        out int nativeError)
+    {
+        if (updates.Count == 0)
+        {
+            nativeError = 0;
+            return true;
+        }
+
+        if (updates.Count == 1)
+            return TrySetWindowPos(updates[0].Handle, updates[0].NativeRect, updates[0].Flags, out nativeError);
+
+        IntPtr hdwp = NativeMethods.BeginDeferWindowPos(updates.Count);
+        if (hdwp != IntPtr.Zero)
+        {
+            bool deferredOk = true;
+            foreach ((long handle, PhysicalRect rect, SetWindowPosFlags flags) in updates)
+            {
+                if (handle == 0 || !rect.IsValid)
+                {
+                    deferredOk = false;
+                    break;
+                }
+
+                hdwp = NativeMethods.DeferWindowPos(
+                    hdwp,
+                    new IntPtr(handle),
+                    IntPtr.Zero,
+                    rect.Left,
+                    rect.Top,
+                    rect.Width,
+                    rect.Height,
+                    (uint)flags);
+                if (hdwp == IntPtr.Zero)
+                {
+                    deferredOk = false;
+                    break;
+                }
+            }
+
+            if (deferredOk && NativeMethods.EndDeferWindowPos(hdwp))
+            {
+                nativeError = 0;
+                return true;
+            }
+        }
+
+        nativeError = 0;
+        foreach ((long handle, PhysicalRect rect, SetWindowPosFlags flags) in updates)
+        {
+            if (!TrySetWindowPos(handle, rect, flags, out nativeError))
+                return false;
+        }
+
+        return true;
+    }
+
+    public void InvalidateMonitorCache()
+    {
+        lock (refreshRateCacheLock)
+            refreshRateCache.Clear();
+    }
+
     private RawWindowRecord? InspectWindowInternal(IntPtr hWnd, int zOrder, IntPtr shellWindow, IntPtr desktopWindow)
     {
         bool isValidHandle = NativeMethods.IsWindow(hWnd);
@@ -438,7 +545,7 @@ public sealed class Win32WindowPlatform : IWindowPlatform
         }
     }
 
-    private static unsafe MonitorInfo? ReadMonitorInfo(IntPtr hMonitor)
+    private unsafe MonitorInfo? ReadMonitorInfo(IntPtr hMonitor)
     {
         var mi = new MONITORINFOEXW
         {
@@ -471,7 +578,107 @@ public sealed class Win32WindowPlatform : IWindowPlatform
             ? $"MON:{monitorBounds.Left},{monitorBounds.Top},{monitorBounds.Width}x{monitorBounds.Height}"
             : deviceName;
 
-        return new MonitorInfo(id, deviceName, isPrimary, monitorBounds, workArea, dpi);
+        double refreshRateHz = GetOrQueryRefreshRateHz(deviceName);
+        return new MonitorInfo(id, deviceName, isPrimary, monitorBounds, workArea, dpi, refreshRateHz);
+    }
+
+    private double GetOrQueryRefreshRateHz(string deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName))
+            return 60.0;
+
+        lock (refreshRateCacheLock)
+        {
+            if (refreshRateCache.TryGetValue(deviceName, out double cached))
+                return cached;
+
+            if (refreshRateCache.Count == 0)
+                PopulateDisplayConfigRefreshRatesLocked(refreshRateCache);
+
+            if (refreshRateCache.TryGetValue(deviceName, out cached))
+                return cached;
+
+            double fallbackHz = QueryEnumDisplaySettingsRefreshRateHz(deviceName);
+            refreshRateCache[deviceName] = fallbackHz;
+            return fallbackHz;
+        }
+    }
+
+    private static unsafe void PopulateDisplayConfigRefreshRatesLocked(Dictionary<string, double> cache)
+    {
+        try
+        {
+            if (NativeMethods.GetDisplayConfigBufferSizes(
+                    NativeConstants.QdcOnlyActivePaths,
+                    out uint pathCount,
+                    out uint modeCount) != 0
+                || pathCount == 0)
+            {
+                return;
+            }
+
+            var paths = new DISPLAYCONFIG_PATH_INFO[pathCount];
+            var modes = new DISPLAYCONFIG_MODE_INFO[modeCount];
+            if (NativeMethods.QueryDisplayConfig(
+                    NativeConstants.QdcOnlyActivePaths,
+                    ref pathCount,
+                    paths,
+                    ref modeCount,
+                    modes,
+                    IntPtr.Zero) != 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < pathCount; i++)
+            {
+                DISPLAYCONFIG_RATIONAL rate = paths[i].TargetInfo.RefreshRate;
+                if (rate.Denominator == 0 || rate.Numerator == 0)
+                    continue;
+
+                double hz = (double)rate.Numerator / rate.Denominator;
+                if (hz < 24.0 || hz > 480.0)
+                    continue;
+
+                var srcName = new DISPLAYCONFIG_SOURCE_DEVICE_NAME
+                {
+                    Header = new DISPLAYCONFIG_DEVICE_INFO_HEADER
+                    {
+                        Type = NativeConstants.DisplayConfigDeviceInfoGetSourceName,
+                        Size = (uint)Marshal.SizeOf<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(),
+                        AdapterId = paths[i].SourceInfo.AdapterId,
+                        Id = paths[i].SourceInfo.Id
+                    }
+                };
+
+                if (NativeMethods.DisplayConfigGetDeviceInfo(ref srcName) == 0)
+                {
+                    string gdiName = new string(srcName.ViewGdiDeviceName).TrimEnd('\0');
+                    if (!string.IsNullOrWhiteSpace(gdiName) && !cache.ContainsKey(gdiName))
+                        cache[gdiName] = Math.Round(hz, 2);
+                }
+            }
+        }
+        catch
+        {
+            // Safe fallback to EnumDisplaySettingsExW / 60 Hz.
+        }
+    }
+
+    private static double QueryEnumDisplaySettingsRefreshRateHz(string deviceName)
+    {
+        var dm = new DEVMODEW
+        {
+            dmSize = (ushort)Marshal.SizeOf<DEVMODEW>()
+        };
+        if (NativeMethods.EnumDisplaySettingsExW(deviceName, NativeConstants.EnumCurrentSettings, ref dm, 0)
+            && dm.dmDisplayFrequency >= 24
+            && dm.dmDisplayFrequency <= 480)
+        {
+            return dm.dmDisplayFrequency;
+        }
+
+        return 60.0;
     }
 
     private static unsafe string ReadWindowText(IntPtr hWnd)

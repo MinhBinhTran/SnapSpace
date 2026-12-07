@@ -468,6 +468,7 @@ internal sealed class MainViewModel : ObservableObject
 
     public void OnDisplayTopologyChanged()
     {
+        platform.InvalidateMonitorCache();
         dragMoveMonitorService?.NotifyDisplayTopologyChanged();
         RefreshEnvironment();
         SetStatus("Phát hiện thay đổi cấu hình màn hình; đã làm mới danh sách màn hình.", StatusSeverity.Info);
@@ -1076,22 +1077,34 @@ internal sealed class MainViewModel : ObservableObject
 
     private void OnDragOverlayUpdated(DragOverlayUpdate update)
     {
-        Application.Current?.Dispatcher.BeginInvoke(() =>
+        Dispatcher? dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null)
+            return;
+
+        if (dispatcher.CheckAccess())
         {
-            if (update.SequenceId < Volatile.Read(ref lastAppliedOverlaySequence))
-                return;
+            ApplyDragOverlayUpdate(update);
+            return;
+        }
 
-            Volatile.Write(ref lastAppliedOverlaySequence, update.SequenceId);
+        dispatcher.BeginInvoke(DispatcherPriority.Send, () => ApplyDragOverlayUpdate(update));
+    }
 
-            if (!update.ShowOverlay || update.Monitor is null || update.Layout is null)
-            {
-                zoneOverlayWindow?.HideOverlay();
-                return;
-            }
+    private void ApplyDragOverlayUpdate(DragOverlayUpdate update)
+    {
+        if (update.SequenceId < Volatile.Read(ref lastAppliedOverlaySequence))
+            return;
 
-            zoneOverlayWindow ??= new ZoneOverlayWindow();
-            zoneOverlayWindow.ShowOverlay(update.Monitor.WorkArea, update.Layout, update.HoveredZoneIndex);
-        });
+        Volatile.Write(ref lastAppliedOverlaySequence, update.SequenceId);
+
+        if (!update.ShowOverlay || update.Monitor is null || update.Layout is null)
+        {
+            zoneOverlayWindow?.HideOverlay();
+            return;
+        }
+
+        zoneOverlayWindow ??= new ZoneOverlayWindow();
+        zoneOverlayWindow.ShowOverlay(update.Monitor.WorkArea, update.Layout, update.HoveredZoneIndex);
     }
 
     private async void OnHotkeyPressed(object? sender, HotkeyAction action)
