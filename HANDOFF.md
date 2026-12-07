@@ -1,12 +1,13 @@
 # Bàn giao dự án SnapSpace
 
-**Trạng thái hiện tại:** Session 01 (`S01 Project Foundation` và `S01.1 Window Shell Bugfix`) đã được chủ dự án nghiệm thu. Quá trình chuyển giao sang môi trường cộng tác GitHub (`M00` và `M01`) đã hoàn tất phần chuẩn bị tài liệu. Session 02 chưa bắt đầu.
+**Trạng thái hiện tại:** Session 01 (`S01`) và Session 02 (`S02 Core Window Engine`: Gate A, Gate B, Gate C) đã hoàn tất và vượt qua kiểm thử tự động ở cả `Debug` và `Release` (`33/33` test đạt, 0 cảnh báo, 0 lỗi).
 
 ## Tóm tắt nền tảng hiện có
-- Solution `SnapSpace.slnx` gồm `SnapSpace.Core` (`net10.0`), `SnapSpace.Windows` (`net10.0-windows`), `SnapSpace.App` (WPF `net10.0-windows`) và 2 project test xUnit (`Microsoft.Testing.Platform`).
-- Shell WPF dùng native Windows chrome, Dark Mode mặc định, góc bo Windows 11, accent `#849BFF`, manifest `PerMonitorV2` / `asInvoker`, Single Instance qua `Mutex`, và preview tĩnh `67:33` co giãn đồng tỷ lệ qua `Viewbox`.
+- **`SnapSpace.Core` (`net10.0`):** `LayoutDefaults`, hình học tọa độ vật lý có dấu (`PhysicalRect`), bù viền bất đối xứng (`FrameOffsets`), quy đổi DPI (`DpiScale`) và các mô hình kết quả/danh tính cửa sổ (`WindowModels`). Độc lập hoàn toàn với WPF và Win32.
+- **`SnapSpace.Windows` (`net10.0-windows`):** `SingleInstance`, tầng P/Invoke Win32/DWM/SHCore x64 (`NativeTypes`, `NativeMethods`, `IWindowPlatform`, `Win32WindowPlatform`), `WindowDiscoveryService`, `UndoHistory` và `WindowPlacementService` (hỗ trợ bù viền từng cạnh, hiệu chỉnh DPI có điều kiện tối đa 1 lượt, tuần tự hóa thao tác và Undo theo transaction).
+- **`SnapSpace.App` (`net10.0-windows`, WPF):** Shell native chrome, Dark Mode, góc bo Windows 11, accent `#849BFF`, manifest `PerMonitorV2` / `asInvoker`, Single Instance qua `Mutex`.
+- **Tests:** `SnapSpace.Core.Tests` (`11` test cases) và `SnapSpace.Windows.Tests` (`22` test cases, bao gồm tích hợp Win32/DWM thực tế trên cửa sổ thử nghiệm chuyên dụng).
 
 ## Bước tiếp theo
-1. Đọc [START_HERE.md](START_HERE.md) và [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
-2. Thực hiện **Session 02 — Gate A** theo tài liệu thiết kế tại [docs/sessions/S02_GATE_A.md](docs/sessions/S02_GATE_A.md) cho **Core Window Engine**.
-3. Theo ủy quyền tự chủ `S02`–`S08`, tạo nhánh `feature/s02-window-engine` từ `main` để triển khai Gate B, kiểm chứng Gate C và mở/merge Pull Request vào `main` sau khi mọi kiểm tra đạt (`PASS`), trừ khi phát sinh điểm nghẽn hoặc thay đổi lớn cần ý kiến chủ dự án.
+1. Thực hiện **Session 03 — Layout Engine** (`Gate A -> Gate B -> Gate C`) trên nhánh `feature/s03-layout-engine`.
+2. Triển khai mô hình zone, 9 bố cục dựng sẵn (`50:50`, `67:33`, `33:67`, `three-columns`, `main-and-two`, `grid-2x2`, `top-bottom`, `full-inset`, `centered`), làm tròn ranh giới deterministic và kết nối với `WindowPlacementService`.

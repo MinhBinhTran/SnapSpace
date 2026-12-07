@@ -1,0 +1,112 @@
+using System.Runtime.InteropServices;
+
+namespace SnapSpace.Windows.Native;
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct RECT
+{
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct POINT
+{
+    public int X;
+    public int Y;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct WINDOWPLACEMENT
+{
+    public uint Length;
+    public uint Flags;
+    public uint ShowCmd;
+    public POINT MinPosition;
+    public POINT MaxPosition;
+    public RECT NormalPosition;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal unsafe struct MONITORINFOEXW
+{
+    public uint Size;
+    public RECT Monitor;
+    public RECT Work;
+    public uint Flags;
+    public fixed char DeviceName[32];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FILETIME
+{
+    public uint LowDateTime;
+    public uint HighDateTime;
+
+    public long ToInt64() => ((long)HighDateTime << 32) | LowDateTime;
+}
+
+[Flags]
+public enum SetWindowPosFlags : uint
+{
+    None = 0,
+    NoSize = 0x0001,
+    NoMove = 0x0002,
+    NoZOrder = 0x0004,
+    NoActivate = 0x0010,
+    NoOwnerZOrder = 0x0200,
+    AsyncWindowPos = 0x4000
+}
+
+public readonly record struct RawWindowPlacement(
+    uint Flags,
+    uint ShowCmd,
+    int MinX,
+    int MinY,
+    int MaxX,
+    int MaxY,
+    int NormalLeft,
+    int NormalTop,
+    int NormalRight,
+    int NormalBottom);
+
+internal static class NativeConstants
+{
+    public const int GwlStyle = -16;
+    public const int GwlExStyle = -20;
+
+    public const long WsCaption = 0x00C0_0000L;
+    public const long WsThickFrame = 0x0004_0000L;
+    public const long WsMaximizeBox = 0x0001_0000L;
+
+    public const long WsExToolWindow = 0x0000_0080L;
+    public const long WsExAppWindow = 0x0004_0000L;
+
+    public const uint GwOwner = 4;
+
+    public const uint SwShowNormal = 1;
+    public const uint SwShowMinimized = 2;
+    public const uint SwShowMaximized = 3;
+    public const uint SwShowNoActivate = 4;
+    public const uint SwRestore = 9;
+
+    public const uint MonitorDefaultToNull = 0;
+    public const uint MonitorInfoFlagPrimary = 1;
+
+    public const int DwmwaExtendedFrameBounds = 9;
+    public const int DwmwaCloaked = 14;
+
+    public const int MdtEffectiveDpi = 0;
+
+    public const uint WmNull = 0x0000;
+    public const uint SmtoBlock = 0x0001;
+    public const uint SmtoAbortIfHung = 0x0002;
+
+    public const uint ProcessQueryLimitedInformation = 0x1000;
+    public const uint TokenQuery = 0x0008;
+    public const int TokenElevation = 20;
+
+    public const int ErrorAccessDenied = 5;
+}
