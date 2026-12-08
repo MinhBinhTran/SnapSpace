@@ -16,6 +16,7 @@ public partial class QuickLayoutWindow : Window
     private Func<MonitorInfo, LayoutDefinition, IReadOnlyList<ZoneWindowAssignment>, Task>? applyCallback;
     private Func<Task>? undoCallback;
     private bool isInitialized;
+    private bool isClosing;
 
     public QuickLayoutWindow()
     {
@@ -51,6 +52,7 @@ public partial class QuickLayoutWindow : Window
         LayoutListBox.ItemsSource = layouts;
         LayoutListBox.SelectedItem = currentSelection ?? layouts.FirstOrDefault();
 
+        zoneAssignments.Clear();
         isInitialized = true;
         RebuildZoneAssignments(foregroundIsEligible ? foregroundHandle : 0);
 
@@ -104,8 +106,7 @@ public partial class QuickLayoutWindow : Window
     protected override void OnDeactivated(EventArgs e)
     {
         base.OnDeactivated(e);
-        if (IsVisible)
-            Hide();
+        CloseSafely();
     }
 
     private void OnMonitorChanged(object sender, SelectionChangedEventArgs e)
@@ -134,7 +135,7 @@ public partial class QuickLayoutWindow : Window
 
     private async void OnUndoClicked(object sender, RoutedEventArgs e)
     {
-        Hide();
+        CloseSafely();
         if (undoCallback is not null)
             await undoCallback();
     }
@@ -161,9 +162,10 @@ public partial class QuickLayoutWindow : Window
                 initial = WindowOptions.FirstOrDefault(w => w.Identity?.Handle == initialForegroundHandle)
                     ?? WindowOptionItem.Empty;
             }
-            else if (previousByZone.TryGetValue(i, out WindowOptionItem? prev) && prev is not null)
+            else if (previousByZone.TryGetValue(i, out WindowOptionItem? prev) && prev?.Identity is WindowIdentity prevId)
             {
-                initial = prev;
+                initial = WindowOptions.FirstOrDefault(w => w.Identity is WindowIdentity id && id.Matches(prevId))
+                    ?? WindowOptionItem.Empty;
             }
 
             item.SetSelectedWindowSilently(initial);
@@ -219,16 +221,25 @@ public partial class QuickLayoutWindow : Window
             return;
         }
 
-        Hide();
+        CloseSafely();
         if (applyCallback is not null)
             await applyCallback(monitorItem.Monitor, selected.Definition, assignments);
     }
 
     private void CloseAndRestoreFocus()
     {
-        Hide();
+        CloseSafely();
         if (previousForegroundHandle != 0)
             _ = SetForegroundWindow(new IntPtr(previousForegroundHandle));
+    }
+
+    private void CloseSafely()
+    {
+        if (isClosing)
+            return;
+
+        isClosing = true;
+        Close();
     }
 
     [DllImport("user32.dll", ExactSpelling = true)]

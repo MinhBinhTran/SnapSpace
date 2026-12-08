@@ -317,14 +317,17 @@ public sealed class WindowPlacementService
             if (!UndoHistory.TryPop(out UndoTransaction? transaction) || transaction is null)
                 return null;
 
-            IReadOnlyList<MonitorInfo> monitors = platform.EnumerateMonitors();
             var outcomes = new List<UndoWindowOutcome>(transaction.Snapshots.Count);
             var recoverableRemaining = new List<WindowUndoSnapshot>();
+            int processedCount = 0;
 
             try
             {
+                IReadOnlyList<MonitorInfo> monitors = platform.EnumerateMonitors();
+
                 foreach (WindowUndoSnapshot snapshot in transaction.Snapshots)
                 {
+                    processedCount++;
                     if (cancellationToken.IsCancellationRequested)
                     {
                         outcomes.Add(new UndoWindowOutcome(
@@ -337,16 +340,42 @@ public sealed class WindowPlacementService
                         continue;
                     }
 
-                    (UndoWindowOutcome outcome, bool shouldRetainSnapshot) =
-                        await RestoreSnapshotAsync(snapshot, monitors, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        (UndoWindowOutcome outcome, bool shouldRetainSnapshot) =
+                            await RestoreSnapshotAsync(snapshot, monitors, cancellationToken).ConfigureAwait(false);
 
-                    outcomes.Add(outcome);
-                    if (shouldRetainSnapshot)
+                        outcomes.Add(outcome);
+                        if (shouldRetainSnapshot)
+                            recoverableRemaining.Add(snapshot);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        outcomes.Add(new UndoWindowOutcome(
+                            snapshot.Identity,
+                            PlacementStatus.Skipped,
+                            PlacementReasonCode.Cancelled,
+                            "Undo cancelled.",
+                            null));
                         recoverableRemaining.Add(snapshot);
+                    }
+                    catch (Exception ex)
+                    {
+                        outcomes.Add(new UndoWindowOutcome(
+                            snapshot.Identity,
+                            PlacementStatus.Failed,
+                            PlacementReasonCode.NativeError,
+                            $"Undo failed safely: {ex.Message}",
+                            null));
+                        recoverableRemaining.Add(snapshot);
+                    }
                 }
             }
             finally
             {
+                for (int i = processedCount; i < transaction.Snapshots.Count; i++)
+                    recoverableRemaining.Add(transaction.Snapshots[i]);
+
                 if (recoverableRemaining.Count > 0)
                 {
                     UndoHistory.Push(new UndoTransaction(

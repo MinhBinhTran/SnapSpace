@@ -13,6 +13,7 @@ public sealed class DisplayChangeCoordinator : IDisposable
     private readonly object syncLock = new();
 
     private Timer? coalesceTimer;
+    private long generation;
     private bool disposed;
     private string? lastSettledSignature;
 
@@ -40,27 +41,30 @@ public sealed class DisplayChangeCoordinator : IDisposable
             onBeforeTopologyChange?.Invoke();
             platform.InvalidateMonitorCache();
 
+            long scheduledGeneration = ++generation;
             coalesceTimer?.Dispose();
-            coalesceTimer = new Timer(_ => SettleTopology(), null, debounceMs, Timeout.Infinite);
+            coalesceTimer = new Timer(_ => SettleTopology(scheduledGeneration), null, debounceMs, Timeout.Infinite);
         }
     }
 
     public DisplayTopologySnapshot FlushNowForTest()
     {
+        long flushGeneration;
         lock (syncLock)
         {
+            flushGeneration = ++generation;
             coalesceTimer?.Dispose();
             coalesceTimer = null;
         }
 
-        return SettleTopology();
+        return SettleTopology(flushGeneration);
     }
 
-    private DisplayTopologySnapshot SettleTopology()
+    private DisplayTopologySnapshot SettleTopology(long expectedGeneration)
     {
         lock (syncLock)
         {
-            if (disposed)
+            if (disposed || expectedGeneration != generation)
             {
                 return DisplayTopologyDetector.Detect(Array.Empty<MonitorInfo>());
             }
@@ -77,8 +81,15 @@ public sealed class DisplayChangeCoordinator : IDisposable
         if (snapshot.ActiveMonitors.Count == 0)
             return snapshot;
 
-        lastSettledSignature = snapshot.TopologySignature;
-        SettledEventsCount++;
+        lock (syncLock)
+        {
+            if (disposed || expectedGeneration != generation)
+                return snapshot;
+
+            lastSettledSignature = snapshot.TopologySignature;
+            SettledEventsCount++;
+        }
+
         onTopologySettled(snapshot);
         return snapshot;
     }

@@ -1,19 +1,21 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options">
-    <SolidColorBrush x:Key="WindowBrush" Color="#F4F6FB" po:Freeze="True" />
+    <!-- Blue Steel (Light) -->
+    <SolidColorBrush x:Key="WindowBrush" Color="#F1F5F9" po:Freeze="True" />
+    <SolidColorBrush x:Key="CanvasBrush" Color="#E6ECF5" po:Freeze="True" />
     <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF" po:Freeze="True" />
-    <SolidColorBrush x:Key="SurfaceBrush" Color="#ECEFF7" po:Freeze="True" />
-    <SolidColorBrush x:Key="CardHoverBrush" Color="#E2E7F4" po:Freeze="True" />
-    <SolidColorBrush x:Key="BorderBrush" Color="#CBD3E6" po:Freeze="True" />
-    <SolidColorBrush x:Key="TextBrush" Color="#141824" po:Freeze="True" />
-    <SolidColorBrush x:Key="MutedTextBrush" Color="#525D75" po:Freeze="True" />
-    <SolidColorBrush x:Key="AccentBrush" Color="#5B73E8" po:Freeze="True" />
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="#4861D9" po:Freeze="True" />
-    <SolidColorBrush x:Key="AccentSoftBrush" Color="#E3E8FF" po:Freeze="True" />
+    <SolidColorBrush x:Key="SurfaceBrush" Color="#E2E8F0" po:Freeze="True" />
+    <SolidColorBrush x:Key="CardHoverBrush" Color="#D7E0EC" po:Freeze="True" />
+    <SolidColorBrush x:Key="BorderBrush" Color="#CBD5E1" po:Freeze="True" />
+    <SolidColorBrush x:Key="TextBrush" Color="#0F172A" po:Freeze="True" />
+    <SolidColorBrush x:Key="MutedTextBrush" Color="#475569" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#2563EB" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#1D4ED8" po:Freeze="True" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="#DBEAFE" po:Freeze="True" />
     <SolidColorBrush x:Key="AccentTextBrush" Color="#FFFFFF" po:Freeze="True" />
-    <SolidColorBrush x:Key="ZoneFillBrush" Color="#E8ECF7" po:Freeze="True" />
-    <SolidColorBrush x:Key="ZoneActiveFillBrush" Color="#D5DFFF" po:Freeze="True" />
+    <SolidColorBrush x:Key="ZoneFillBrush" Color="#E9EFF8" po:Freeze="True" />
+    <SolidColorBrush x:Key="ZoneActiveFillBrush" Color="#CFE0FC" po:Freeze="True" />
     <SolidColorBrush x:Key="SuccessBrush" Color="#15803D" po:Freeze="True" />
     <SolidColorBrush x:Key="SuccessBgBrush" Color="#DCFCE7" po:Freeze="True" />
     <SolidColorBrush x:Key="WarningBrush" Color="#B45309" po:Freeze="True" />

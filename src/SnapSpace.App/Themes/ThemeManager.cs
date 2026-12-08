@@ -10,10 +10,18 @@ public enum AppThemeMode
     System
 }
 
+public enum AppColorPalette
+{
+    BlueSteel,
+    CyanGraphite
+}
+
 internal static class ThemeManager
 {
-    private static readonly Uri DarkUri = new("/SnapSpace.App;component/Themes/DarkTheme.xaml", UriKind.Relative);
-    private static readonly Uri LightUri = new("/SnapSpace.App;component/Themes/LightTheme.xaml", UriKind.Relative);
+    private static readonly Uri BlueSteelDarkUri = new("/SnapSpace.App;component/Themes/DarkTheme.xaml", UriKind.Relative);
+    private static readonly Uri BlueSteelLightUri = new("/SnapSpace.App;component/Themes/LightTheme.xaml", UriKind.Relative);
+    private static readonly Uri CyanGraphiteDarkUri = new("/SnapSpace.App;component/Themes/CyanGraphiteDark.xaml", UriKind.Relative);
+    private static readonly Uri CyanGraphiteLightUri = new("/SnapSpace.App;component/Themes/CyanGraphiteLight.xaml", UriKind.Relative);
 
     public static Func<bool> SystemDarkThemeDetector { get; set; } = IsWindowsAppsDarkThemeEnabled;
 
@@ -26,19 +34,27 @@ internal static class ThemeManager
             _ => true
         };
 
-    public static void ApplyTheme(Application? app, AppThemeMode mode)
+    public static void ApplyTheme(Application? app, AppThemeMode mode, AppColorPalette palette = AppColorPalette.BlueSteel)
     {
         if (app is null)
             return;
 
         bool isDark = ResolveIsDark(mode);
-        Uri targetUri = isDark ? DarkUri : LightUri;
+        Uri targetUri = (palette, isDark) switch
+        {
+            (AppColorPalette.CyanGraphite, true) => CyanGraphiteDarkUri,
+            (AppColorPalette.CyanGraphite, false) => CyanGraphiteLightUri,
+            (_, true) => BlueSteelDarkUri,
+            _ => BlueSteelLightUri
+        };
 
         var dictionaries = app.Resources.MergedDictionaries;
         ResourceDictionary? existingTheme = dictionaries.FirstOrDefault(d =>
             d.Source is not null
             && (d.Source.OriginalString.Contains("DarkTheme.xaml", StringComparison.OrdinalIgnoreCase)
-                || d.Source.OriginalString.Contains("LightTheme.xaml", StringComparison.OrdinalIgnoreCase)));
+                || d.Source.OriginalString.Contains("LightTheme.xaml", StringComparison.OrdinalIgnoreCase)
+                || d.Source.OriginalString.Contains("CyanGraphiteDark.xaml", StringComparison.OrdinalIgnoreCase)
+                || d.Source.OriginalString.Contains("CyanGraphiteLight.xaml", StringComparison.OrdinalIgnoreCase)));
 
         var nextDict = new ResourceDictionary { Source = targetUri };
         if (existingTheme is not null)

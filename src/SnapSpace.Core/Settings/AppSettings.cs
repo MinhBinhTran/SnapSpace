@@ -77,6 +77,7 @@ public sealed class AppSettings
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string ThemeMode { get; set; } = "Dark";
+    public string ColorPalette { get; set; } = "BlueSteel";
     public int OuterGapDip { get; set; } = LayoutDefaults.OuterGapDip;
     public int InnerGapDip { get; set; } = LayoutDefaults.InnerGapDip;
     public string SelectedLayoutId { get; set; } = BuiltInLayouts.Default.Id;
@@ -112,6 +113,11 @@ public sealed class AppSettings
         {
             ThemeMode = "Dark";
         }
+
+        if (string.Equals(ColorPalette, "CyanGraphite", StringComparison.OrdinalIgnoreCase))
+            ColorPalette = "CyanGraphite";
+        else
+            ColorPalette = "BlueSteel";
 
         OuterGapDip = Math.Clamp(OuterGapDip, LayoutGapLimits.MinOuterGapDip, LayoutGapLimits.MaxOuterGapDip);
         InnerGapDip = Math.Clamp(InnerGapDip, LayoutGapLimits.MinInnerGapDip, LayoutGapLimits.MaxInnerGapDip);

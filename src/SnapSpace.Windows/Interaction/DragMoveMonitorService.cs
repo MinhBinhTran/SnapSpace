@@ -7,6 +7,12 @@ using SnapSpace.Windows.Native;
 
 namespace SnapSpace.Windows.Interaction;
 
+public sealed record MonitorPlacementContext(
+    LayoutDefinition Layout,
+    GapSettings Gaps,
+    bool EnableAnimations = true,
+    int AnimationDurationMs = 150);
+
 public sealed record DragOverlayUpdate(
     long SequenceId,
     bool ShowOverlay,
@@ -46,7 +52,7 @@ public sealed class DragMoveMonitorService : IDisposable
     private readonly WindowPlacementService placementService;
     private readonly IDragInputProvider inputProvider;
     private readonly DragSessionStateMachine stateMachine = new();
-    private readonly Func<(LayoutDefinition Layout, GapSettings Gaps)> settingsProvider;
+    private readonly Func<MonitorInfo, MonitorPlacementContext> contextProvider;
     private readonly Action<DragOverlayUpdate> overlayCallback;
     private readonly object stateLock = new();
 
@@ -70,11 +76,32 @@ public sealed class DragMoveMonitorService : IDisposable
         Func<(LayoutDefinition Layout, GapSettings Gaps)> settingsProvider,
         Action<DragOverlayUpdate> overlayCallback,
         IDragInputProvider? inputProvider = null)
+        : this(
+            platform,
+            discoveryService,
+            placementService,
+            _ =>
+            {
+                (LayoutDefinition layout, GapSettings gaps) = (settingsProvider ?? throw new ArgumentNullException(nameof(settingsProvider)))();
+                return new MonitorPlacementContext(layout, gaps);
+            },
+            overlayCallback,
+            inputProvider)
+    {
+    }
+
+    public DragMoveMonitorService(
+        IWindowPlatform platform,
+        WindowDiscoveryService discoveryService,
+        WindowPlacementService placementService,
+        Func<MonitorInfo, MonitorPlacementContext> contextProvider,
+        Action<DragOverlayUpdate> overlayCallback,
+        IDragInputProvider? inputProvider = null)
     {
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
         this.discoveryService = discoveryService ?? throw new ArgumentNullException(nameof(discoveryService));
         this.placementService = placementService ?? throw new ArgumentNullException(nameof(placementService));
-        this.settingsProvider = settingsProvider ?? throw new ArgumentNullException(nameof(settingsProvider));
+        this.contextProvider = contextProvider ?? throw new ArgumentNullException(nameof(contextProvider));
         this.overlayCallback = overlayCallback ?? throw new ArgumentNullException(nameof(overlayCallback));
         this.inputProvider = inputProvider ?? new Win32DragInputProvider();
     }
@@ -166,10 +193,21 @@ public sealed class DragMoveMonitorService : IDisposable
                 lastEmittedOverlay = null;
                 hideUpdate = CreateHideUpdateLocked();
             }
+            else
+            {
+                cachedSessionMonitors = null;
+                cachedSessionLayouts.Clear();
+            }
         }
 
         if (hideUpdate is not null)
             overlayCallback(hideUpdate);
+    }
+
+    public void InvalidateLayoutCache()
+    {
+        lock (stateLock)
+            cachedSessionLayouts.Clear();
     }
 
     public void Dispose()
@@ -457,7 +495,9 @@ public sealed class DragMoveMonitorService : IDisposable
 
             if (cursorMonitor is not null)
             {
-                (LayoutDefinition layoutDef, GapSettings gaps) = settingsProvider();
+                MonitorPlacementContext ctx = contextProvider(cursorMonitor);
+                LayoutDefinition layoutDef = ctx.Layout;
+                GapSettings gaps = ctx.Gaps;
                 var cacheKey = (cursorMonitor.Id, layoutDef.Id, gaps.OuterGapDip, gaps.InnerGapDip);
                 lock (stateLock)
                 {
@@ -485,8 +525,14 @@ public sealed class DragMoveMonitorService : IDisposable
     {
         try
         {
+            MonitorPlacementContext ctx = contextProvider(targetMonitor);
             await placementService.ApplyBatchAsync(
-                [new WindowPlacementRequest(targetWindow, targetZone.Bounds, targetMonitor.Id)])
+                [new WindowPlacementRequest(
+                    targetWindow,
+                    targetZone.Bounds,
+                    targetMonitor.Id,
+                    EnableAnimationOverride: ctx.EnableAnimations,
+                    AnimationDurationMsOverride: ctx.AnimationDurationMs)])
                 .ConfigureAwait(false);
         }
         catch

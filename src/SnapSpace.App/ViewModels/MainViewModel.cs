@@ -1,7 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Threading;
-using Microsoft.Win32;
+using SnapSpace.App.Runtime;
 using SnapSpace.App.Themes;
 using SnapSpace.App.Windows;
 using SnapSpace.Core;
@@ -11,18 +11,19 @@ using SnapSpace.Core.Interaction;
 using SnapSpace.Core.Layouts;
 using SnapSpace.Core.Settings;
 using SnapSpace.Core.Windows;
-using SnapSpace.Windows.Display;
 using SnapSpace.Windows.Engine;
+using SnapSpace.Windows.Integration;
 using SnapSpace.Windows.Interaction;
 using SnapSpace.Windows.Native;
 using SnapSpace.Windows.Storage;
-using SnapSpace.Windows.Integration;
 
 namespace SnapSpace.App.ViewModels;
 
 internal enum AppTab
 {
     Layouts,
+    Presets,
+    Displays,
     Settings
 }
 
@@ -53,11 +54,25 @@ internal sealed record MonitorOptionItem(MonitorInfo Monitor, string DisplayName
             ? $"{monitor.FriendlyName} [{monitor.DeviceName}]"
             : monitor.DeviceName;
         string connPart = string.IsNullOrEmpty(connTag) ? string.Empty : $" · {connTag}";
-        int hz = (int)Math.Round(monitor.RefreshRateHz);
-        string label = $"{namePart}{primaryTag}{connPart} · {monitor.WorkArea.Width}×{monitor.WorkArea.Height}{oriTag} · {scalePercent}% · {hz} Hz";
+        string hzPart = monitor.RefreshRateHz > 0 ? $" · {(int)Math.Round(monitor.RefreshRateHz)} Hz" : string.Empty;
+        string label = $"{namePart}{primaryTag}{connPart} · {monitor.WorkArea.Width}×{monitor.WorkArea.Height}{oriTag} · {scalePercent}%{hzPart}";
         return new MonitorOptionItem(monitor, label);
     }
 }
+
+internal sealed record WorkspaceMonitorCanvasItem(
+    MonitorInfo Monitor,
+    string Title,
+    string ResolutionText,
+    string MetricsText,
+    string LayoutName,
+    bool IsPrimary,
+    bool IsSelected,
+    double Left,
+    double Top,
+    double Width,
+    double Height,
+    ComputedLayout? PreviewLayout);
 
 internal sealed record DisplayProfileItemViewModel(string Id, string Name, DisplayTopologyKind TopologyKind)
 {
@@ -73,60 +88,30 @@ internal sealed record DisplayProfileItemViewModel(string Id, string Name, Displ
 }
 
 internal sealed record ThemeOptionItem(AppThemeMode Mode, string DisplayName);
+internal sealed record PaletteOptionItem(AppColorPalette Palette, string DisplayName, string AccentHex);
 
-internal sealed class MainViewModel : ObservableObject
+internal sealed class MainViewModel : ObservableObject, IDisposable
 {
-    private readonly IWindowPlatform platform;
-    private readonly WindowDiscoveryService discoveryService;
-    private readonly WindowPlacementService placementService;
-    private readonly LayoutApplicationService layoutApplicationService;
-    private readonly ForegroundSnapService foregroundSnapService;
-    private readonly GlobalHotkeyService hotkeyService;
-    private readonly SettingsStore? settingsStore;
-    private readonly StartupRegistrationService? startupService;
-    private readonly DispatcherTimer? saveDebounceTimer;
-    private readonly DisplayProfileManager profileManager = new();
-    private readonly DisplayChangeCoordinator displayChangeCoordinator;
-    private CancellationTokenSource? activePlacementCts;
-    private DragMoveMonitorService? dragMoveMonitorService;
-    private ZoneOverlayWindow? zoneOverlayWindow;
-    private QuickLayoutWindow? quickLayoutWindow;
-    private IntPtr hostWindowHandle;
+    private readonly SnapSpaceRuntime runtime;
+    private readonly bool ownsRuntime;
+    private readonly Dispatcher? uiDispatcher;
 
     private AppTab activeTab = AppTab.Layouts;
     private MonitorOptionItem? selectedMonitor;
     private LayoutPresetItemViewModel? selectedLayout;
     private DisplayProfileItemViewModel? selectedDisplayProfile;
-    private bool autoSwitchDisplayProfiles = true;
-    private bool notifyOnDisplayProfileChange;
-    private string activeTopologySummary = "Đang nhận diện cấu hình màn hình...";
-    private string activeProfileModeBadge = "Tự động";
-    private bool isApplyingProfilePreferences;
+    private bool isSyncingFromRuntime;
     private int outerGapDip = LayoutDefaults.OuterGapDip;
     private int innerGapDip = LayoutDefaults.InnerGapDip;
     private ComputedLayout? currentPreviewLayout;
     private IReadOnlyDictionary<int, string>? zoneLabels;
     private string? layoutValidationError;
-    private bool allowRestoreMaximized;
-    private bool enableGlobalHotkeys = true;
-    private bool enableShiftDragOverlay = true;
-    private bool closeToTray = true;
-    private bool hasShownCloseToTrayNotice;
-    private bool startWithWindows;
-    private bool startMinimizedToTray = true;
-    private bool enableAnimations = true;
-    private readonly Dictionary<string, string> preferredLayoutByMonitor = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<HotkeyAction, HotkeyGesture> configuredHotkeys = new(HotkeyDefaults.All);
-    private IDisposable? systemThemeSubscription;
-    private long lastAppliedOverlaySequence;
-    private bool hasCompletedStartupConsent;
-    private bool isSettingsWriteProtected;
-    private bool suppressSaveScheduling;
-    private string hotkeyStatusMessage = "Phím tắt mặc định: Ctrl+Alt+Space (Quick Layout), Ctrl+Alt+Z (Hoàn tác), Ctrl+Alt+Left/Right.";
-    private AppThemeMode selectedThemeMode = AppThemeMode.Dark;
+    private string activeTopologySummary = "Đang nhận diện cấu hình màn hình...";
+    private string activeProfileModeBadge = "Tự động";
     private bool isBusy;
     private string statusMessage = "Chọn bố cục và cửa sổ để sắp xếp.";
     private StatusSeverity statusSeverity = StatusSeverity.Info;
+    private bool disposed;
 
     public MainViewModel()
         : this(new Win32WindowPlatform(), null, null)
@@ -138,61 +123,45 @@ internal sealed class MainViewModel : ObservableObject
         SettingsStore? settingsStore = null,
         StartupRegistrationService? startupService = null,
         IHotkeyPlatform? hotkeyPlatform = null)
+        : this(new SnapSpaceRuntime(platform, settingsStore, startupService, hotkeyPlatform), ownsRuntime: true)
     {
-        this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
-        this.settingsStore = settingsStore;
-        this.startupService = startupService;
-        discoveryService = new WindowDiscoveryService(this.platform);
-        placementService = new WindowPlacementService(
-            this.platform,
-            discoveryService,
-            new WindowPlacementOptions(EnableAnimations: enableAnimations));
-        layoutApplicationService = new LayoutApplicationService(placementService);
-        foregroundSnapService = new ForegroundSnapService(this.platform, discoveryService, layoutApplicationService);
-        hotkeyService = new GlobalHotkeyService(hotkeyPlatform);
-        hotkeyService.HotkeyPressed += OnHotkeyPressed;
+    }
 
-        displayChangeCoordinator = new DisplayChangeCoordinator(
-            this.platform,
-            OnSettledTopologyChanged,
-            CancelActiveOperationsForTopologyChange);
+    internal MainViewModel(SnapSpaceRuntime runtime)
+        : this(runtime, ownsRuntime: false)
+    {
+    }
 
-        if (Application.Current is not null)
-        {
-            systemThemeSubscription = ThemeManager.SubscribeSystemThemeChanges(() =>
-            {
-                Application.Current?.Dispatcher.BeginInvoke(RefreshSystemThemeIfActive);
-            });
-            SystemEvents.PowerModeChanged += OnSystemPowerModeChanged;
-        }
+    private MainViewModel(SnapSpaceRuntime runtime, bool ownsRuntime)
+    {
+        this.runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
+        this.ownsRuntime = ownsRuntime;
+        uiDispatcher = Application.Current?.Dispatcher is { } appDisp && appDisp.CheckAccess() ? appDisp : null;
 
-        if (this.settingsStore is not null && Application.Current is not null)
-        {
-            saveDebounceTimer = new DispatcherTimer(DispatcherPriority.Background, Application.Current.Dispatcher)
-            {
-                Interval = TimeSpan.FromMilliseconds(350)
-            };
-            saveDebounceTimer.Tick += async (_, _) =>
-            {
-                saveDebounceTimer.Stop();
-                await SaveSettingsNowAsync();
-            };
-        }
-
-        if (this.startupService is not null)
-            startWithWindows = this.startupService.IsEnabled();
+        this.runtime.StateChanged += OnRuntimeStateChanged;
+        this.runtime.ThemeChanged += OnRuntimeThemeChanged;
+        this.runtime.DisplayProfileNotificationRequested += OnRuntimeDisplayProfileNotification;
+        this.runtime.ExitRequested += OnRuntimeExitRequested;
+        this.runtime.StatusChanged += OnRuntimeStatusChanged;
 
         Monitors = new ObservableCollection<MonitorOptionItem>();
+        WorkspaceMonitors = new ObservableCollection<WorkspaceMonitorCanvasItem>();
         DisplayProfiles = new ObservableCollection<DisplayProfileItemViewModel>();
-        Layouts = new ObservableCollection<LayoutPresetItemViewModel>(
-            BuiltInLayouts.All.Select(layout => new LayoutPresetItemViewModel(layout)));
+        Layouts = new ObservableCollection<LayoutPresetItemViewModel>();
         WindowOptions = new ObservableCollection<WindowOptionItem> { WindowOptionItem.Empty };
         ZoneAssignments = new ObservableCollection<ZoneAssignmentItemViewModel>();
+
         ThemeOptions = new ObservableCollection<ThemeOptionItem>
         {
             new(AppThemeMode.Dark, "Tối (Mặc định)"),
             new(AppThemeMode.Light, "Sáng"),
             new(AppThemeMode.System, "Theo hệ thống")
+        };
+
+        PaletteOptions = new ObservableCollection<PaletteOptionItem>
+        {
+            new(AppColorPalette.BlueSteel, "Blue Steel (Mặc định)", "#3B82F6"),
+            new(AppColorPalette.CyanGraphite, "Cyan Graphite", "#06B6D4")
         };
 
         RefreshCommand = new RelayCommand(RefreshEnvironment, () => !IsBusy);
@@ -201,19 +170,20 @@ internal sealed class MainViewModel : ObservableObject
         ApplyCommand = new AsyncRelayCommand(ApplyAsync, () => CanApply);
         UndoCommand = new AsyncRelayCommand(UndoAsync, () => CanUndo);
         SelectLayoutsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Layouts);
+        SelectPresetsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Presets);
+        SelectDisplaysTabCommand = new RelayCommand(() => ActiveTab = AppTab.Displays);
         SelectSettingsTabCommand = new RelayCommand(() => ActiveTab = AppTab.Settings);
-        ExitApplicationCommand = new RelayCommand(() => ExitRequested?.Invoke(this, EventArgs.Empty));
+        ExitApplicationCommand = new RelayCommand(() => this.runtime.RequestExit());
         CreateCustomLayoutCommand = new RelayCommand(OpenCreateCustomLayoutDialog, () => !IsBusy && SelectedMonitor is not null);
         DuplicateLayoutCommand = new RelayCommand(DuplicateSelectedLayout, () => !IsBusy && SelectedLayout is not null);
         EditCustomLayoutCommand = new RelayCommand(OpenEditCustomLayoutDialog, () => CanEditSelectedLayout);
         DeleteCustomLayoutCommand = new RelayCommand(ConfirmAndDeleteSelectedCustomLayout, () => CanDeleteSelectedLayout);
-        ResetHotkeysCommand = new RelayCommand(ResetHotkeysToDefaults, () => !IsBusy);
-        AcceptStartupConsentCommand = new RelayCommand(() => CompleteStartupConsent(enableStartup: true));
-        DeclineStartupConsentCommand = new RelayCommand(() => CompleteStartupConsent(enableStartup: false));
+        ResetHotkeysCommand = new RelayCommand(() => this.runtime.ResetHotkeysToDefaults(), () => !IsBusy);
+        AcceptStartupConsentCommand = new RelayCommand(() => this.runtime.CompleteStartupConsent(enableStartup: true));
+        DeclineStartupConsentCommand = new RelayCommand(() => this.runtime.CompleteStartupConsent(enableStartup: false));
 
-        selectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
-        RefreshEnvironment();
-        ResolveAndApplyDisplayProfile(emitNotification: false);
+        SyncAllFromRuntime();
+        RefreshWindows();
     }
 
     public event EventHandler<AppThemeMode>? ThemeChanged;
@@ -221,11 +191,13 @@ internal sealed class MainViewModel : ObservableObject
     public event EventHandler<(string Title, string Message)>? DisplayProfileNotificationRequested;
 
     public ObservableCollection<MonitorOptionItem> Monitors { get; }
+    public ObservableCollection<WorkspaceMonitorCanvasItem> WorkspaceMonitors { get; }
     public ObservableCollection<DisplayProfileItemViewModel> DisplayProfiles { get; }
     public ObservableCollection<LayoutPresetItemViewModel> Layouts { get; }
     public ObservableCollection<WindowOptionItem> WindowOptions { get; }
     public ObservableCollection<ZoneAssignmentItemViewModel> ZoneAssignments { get; }
     public ObservableCollection<ThemeOptionItem> ThemeOptions { get; }
+    public ObservableCollection<PaletteOptionItem> PaletteOptions { get; }
 
     public RelayCommand RefreshCommand { get; }
     public RelayCommand AutoAssignCommand { get; }
@@ -233,6 +205,8 @@ internal sealed class MainViewModel : ObservableObject
     public AsyncRelayCommand ApplyCommand { get; }
     public AsyncRelayCommand UndoCommand { get; }
     public RelayCommand SelectLayoutsTabCommand { get; }
+    public RelayCommand SelectPresetsTabCommand { get; }
+    public RelayCommand SelectDisplaysTabCommand { get; }
     public RelayCommand SelectSettingsTabCommand { get; }
     public RelayCommand ExitApplicationCommand { get; }
     public RelayCommand CreateCustomLayoutCommand { get; }
@@ -243,9 +217,10 @@ internal sealed class MainViewModel : ObservableObject
     public RelayCommand AcceptStartupConsentCommand { get; }
     public RelayCommand DeclineStartupConsentCommand { get; }
 
+    public DisplayProfileManager DisplayProfileManager => runtime.ProfileManager;
     public bool CanEditSelectedLayout => !IsBusy && SelectedLayout is { Definition.IsBuiltIn: false };
     public bool CanDeleteSelectedLayout => CanEditSelectedLayout;
-    public bool ShowStartupConsentPrompt => !StartWithWindows && !hasCompletedStartupConsent;
+    public bool ShowStartupConsentPrompt => !StartWithWindows && !runtime.HasCompletedStartupConsent;
 
     public AppTab ActiveTab
     {
@@ -256,11 +231,15 @@ internal sealed class MainViewModel : ObservableObject
                 return;
 
             OnPropertyChanged(nameof(IsLayoutsTab));
+            OnPropertyChanged(nameof(IsPresetsTab));
+            OnPropertyChanged(nameof(IsDisplaysTab));
             OnPropertyChanged(nameof(IsSettingsTab));
         }
     }
 
     public bool IsLayoutsTab => ActiveTab == AppTab.Layouts;
+    public bool IsPresetsTab => ActiveTab == AppTab.Presets;
+    public bool IsDisplaysTab => ActiveTab == AppTab.Displays;
     public bool IsSettingsTab => ActiveTab == AppTab.Settings;
 
     public MonitorOptionItem? SelectedMonitor
@@ -271,35 +250,37 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref selectedMonitor, value))
                 return;
 
-            if (value is not null && !suppressSaveScheduling && !isApplyingProfilePreferences)
-            {
-                if (profileManager.ActiveProfile is DisplayProfile activeProfile)
-                {
-                    ApplyMonitorPreferenceToUi(activeProfile, value.Monitor);
-                }
-                else
-                {
-                    string preferredId = LayoutPresetManager.ResolvePreferredLayoutId(
-                        value.Monitor.Id,
-                        preferredLayoutByMonitor,
-                        Layouts.Select(l => l.Definition).ToArray(),
-                        SelectedLayout?.Id);
-
-                    LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
-                        string.Equals(l.Id, preferredId, StringComparison.OrdinalIgnoreCase));
-                    if (match is not null && !ReferenceEquals(match, SelectedLayout))
-                    {
-                        selectedLayout = match;
-                        OnPropertyChanged(nameof(SelectedLayout));
-                        RebuildZoneAssignments();
-                    }
-                }
-            }
+            if (value is not null && !isSyncingFromRuntime)
+                ApplyMonitorPreferenceToUi(value.Monitor);
 
             RecomputeAllPreviews();
+            RebuildWorkspaceCanvas();
             OnPropertyChanged(nameof(OuterGapPx));
             OnPropertyChanged(nameof(InnerGapPx));
+            OnPropertyChanged(nameof(SelectedMonitorTitle));
+            OnPropertyChanged(nameof(SelectedMonitorSpecs));
             RaiseCommandStates();
+        }
+    }
+
+    public string SelectedMonitorTitle =>
+        SelectedMonitor is null
+            ? "Chưa chọn màn hình"
+            : (!string.IsNullOrWhiteSpace(SelectedMonitor.Monitor.FriendlyName)
+                ? SelectedMonitor.Monitor.FriendlyName
+                : SelectedMonitor.Monitor.DeviceName);
+
+    public string SelectedMonitorSpecs
+    {
+        get
+        {
+            if (SelectedMonitor is null)
+                return "—";
+            MonitorInfo m = SelectedMonitor.Monitor;
+            int dpiPct = (int)Math.Round(m.Dpi.DpiX * 100.0 / SnapSpace.Core.Geometry.DpiScale.StandardDpi);
+            string hz = m.RefreshRateHz > 0 ? $"{(int)Math.Round(m.RefreshRateHz)} Hz" : "Chưa rõ Hz";
+            string pri = m.IsPrimary ? "Chính · " : string.Empty;
+            return $"{pri}{m.WorkArea.Width}×{m.WorkArea.Height} · DPI {dpiPct}% · {hz}";
         }
     }
 
@@ -308,56 +289,39 @@ internal sealed class MainViewModel : ObservableObject
         get => selectedDisplayProfile;
         set
         {
-            if (!SetProperty(ref selectedDisplayProfile, value) || value is null || isApplyingProfilePreferences || suppressSaveScheduling)
+            if (!SetProperty(ref selectedDisplayProfile, value) || isSyncingFromRuntime || value is null)
                 return;
 
-            DisplayProfile? selected = profileManager.SelectManualProfile(value.Id);
-            if (selected is not null)
-            {
-                if (AutoSwitchDisplayProfiles)
-                {
-                    autoSwitchDisplayProfiles = false;
-                    profileManager.AutoSwitchEnabled = false;
-                    OnPropertyChanged(nameof(AutoSwitchDisplayProfiles));
-                }
-
-                ActiveProfileModeBadge = "Thủ công";
-                if (SelectedMonitor is not null)
-                    ApplyMonitorPreferenceToUi(selected, SelectedMonitor.Monitor);
-                ScheduleSettingsSave();
-                SetStatus($"Đã chuyển sang hồ sơ \"{selected.Name}\" (không tự ý di chuyển cửa sổ).", StatusSeverity.Info);
-            }
+            DisplayProfile? selected = runtime.SelectManualDisplayProfile(value.Id);
+            if (selected is not null && SelectedMonitor is not null)
+                ApplyMonitorPreferenceToUi(SelectedMonitor.Monitor);
         }
     }
 
     public bool AutoSwitchDisplayProfiles
     {
-        get => autoSwitchDisplayProfiles;
+        get => runtime.AutoSwitchDisplayProfiles;
         set
         {
-            if (!SetProperty(ref autoSwitchDisplayProfiles, value))
+            if (runtime.AutoSwitchDisplayProfiles == value)
                 return;
 
-            profileManager.AutoSwitchEnabled = value;
-            ActiveProfileModeBadge = value ? "Tự động" : "Thủ công";
-            if (value && !suppressSaveScheduling)
-            {
-                profileManager.ManualProfileId = null;
-                ResolveAndApplyDisplayProfile(emitNotification: false);
-            }
-            ScheduleSettingsSave();
+            runtime.SetAutoSwitchDisplayProfiles(value);
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ActiveProfileModeBadge));
         }
     }
 
     public bool NotifyOnDisplayProfileChange
     {
-        get => notifyOnDisplayProfileChange;
+        get => runtime.NotifyOnDisplayProfileChange;
         set
         {
-            if (!SetProperty(ref notifyOnDisplayProfileChange, value))
+            if (runtime.NotifyOnDisplayProfileChange == value)
                 return;
 
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(notifyOnProfileChangeValue: value);
+            OnPropertyChanged();
         }
     }
 
@@ -381,16 +345,13 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref selectedLayout, value))
                 return;
 
-            if (value is not null && SelectedMonitor is not null && !suppressSaveScheduling && !isApplyingProfilePreferences)
-            {
-                preferredLayoutByMonitor[SelectedMonitor.Monitor.Id] = value.Id;
-                PersistCurrentMonitorPreferenceToProfile();
-            }
+            if (!isSyncingFromRuntime && SelectedMonitor is not null && value is not null)
+                runtime.UpdateMonitorPreference(SelectedMonitor.Monitor, value.Id, OuterGapDip, InnerGapDip, EnableAnimations, runtime.AnimationDurationMs);
 
             RebuildZoneAssignments();
             RecomputeCurrentPreview();
+            RebuildWorkspaceCanvas();
             RaiseCommandStates();
-            ScheduleSettingsSave();
         }
     }
 
@@ -403,13 +364,13 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref outerGapDip, clamped))
                 return;
 
-            if (!suppressSaveScheduling && !isApplyingProfilePreferences)
-                PersistCurrentMonitorPreferenceToProfile();
+            if (!isSyncingFromRuntime && SelectedMonitor is not null && SelectedLayout is not null)
+                runtime.UpdateMonitorPreference(SelectedMonitor.Monitor, SelectedLayout.Id, clamped, InnerGapDip, EnableAnimations, runtime.AnimationDurationMs);
 
             OnPropertyChanged(nameof(OuterGapPx));
             RecomputeAllPreviews();
+            RebuildWorkspaceCanvas();
             RaiseCommandStates();
-            ScheduleSettingsSave();
         }
     }
 
@@ -422,13 +383,13 @@ internal sealed class MainViewModel : ObservableObject
             if (!SetProperty(ref innerGapDip, clamped))
                 return;
 
-            if (!suppressSaveScheduling && !isApplyingProfilePreferences)
-                PersistCurrentMonitorPreferenceToProfile();
+            if (!isSyncingFromRuntime && SelectedMonitor is not null && SelectedLayout is not null)
+                runtime.UpdateMonitorPreference(SelectedMonitor.Monitor, SelectedLayout.Id, OuterGapDip, clamped, EnableAnimations, runtime.AnimationDurationMs);
 
             OnPropertyChanged(nameof(InnerGapPx));
             RecomputeAllPreviews();
+            RebuildWorkspaceCanvas();
             RaiseCommandStates();
-            ScheduleSettingsSave();
         }
     }
 
@@ -452,10 +413,8 @@ internal sealed class MainViewModel : ObservableObject
         get => layoutValidationError;
         private set
         {
-            if (!SetProperty(ref layoutValidationError, value))
-                return;
-
-            OnPropertyChanged(nameof(HasLayoutValidationError));
+            if (SetProperty(ref layoutValidationError, value))
+                OnPropertyChanged(nameof(HasLayoutValidationError));
         }
     }
 
@@ -463,403 +422,133 @@ internal sealed class MainViewModel : ObservableObject
 
     public bool AllowRestoreMaximized
     {
-        get => allowRestoreMaximized;
+        get => runtime.AllowRestoreMaximized;
         set
         {
-            if (!SetProperty(ref allowRestoreMaximized, value))
+            if (runtime.AllowRestoreMaximized == value)
                 return;
-
-            RefreshWindows();
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(allowRestoreMaximizedValue: value);
+            OnPropertyChanged();
         }
     }
 
     public bool EnableGlobalHotkeys
     {
-        get => enableGlobalHotkeys;
+        get => runtime.EnableGlobalHotkeys;
         set
         {
-            if (!SetProperty(ref enableGlobalHotkeys, value))
+            if (runtime.EnableGlobalHotkeys == value)
                 return;
-
-            ApplyHotkeyState();
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(enableGlobalHotkeysValue: value);
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HotkeyStatusMessage));
         }
     }
 
     public bool EnableShiftDragOverlay
     {
-        get => enableShiftDragOverlay;
+        get => runtime.EnableShiftDragOverlay;
         set
         {
-            if (!SetProperty(ref enableShiftDragOverlay, value))
+            if (runtime.EnableShiftDragOverlay == value)
                 return;
-
-            ApplyDragMonitorState();
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(enableShiftDragValue: value);
+            OnPropertyChanged();
         }
     }
 
     public bool CloseToTray
     {
-        get => closeToTray;
+        get => runtime.CloseToTray;
         set
         {
-            if (!SetProperty(ref closeToTray, value))
+            if (runtime.CloseToTray == value)
                 return;
-
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(closeToTrayValue: value);
+            OnPropertyChanged();
         }
     }
 
-    public bool HasShownCloseToTrayNotice
-    {
-        get => hasShownCloseToTrayNotice;
-        private set => SetProperty(ref hasShownCloseToTrayNotice, value);
-    }
+    public bool HasShownCloseToTrayNotice => runtime.HasShownCloseToTrayNotice;
 
     public bool StartWithWindows
     {
-        get => startWithWindows;
+        get => runtime.StartWithWindows;
         set
         {
-            if (!SetProperty(ref startWithWindows, value))
+            if (runtime.StartWithWindows == value)
                 return;
-
-            if (!suppressSaveScheduling && startupService is not null)
-            {
-                try
-                {
-                    if (value)
-                    {
-                        string? exePath = Environment.ProcessPath;
-                        if (!string.IsNullOrWhiteSpace(exePath))
-                            startupService.Enable(exePath, StartMinimizedToTray);
-                    }
-                    else
-                    {
-                        startupService.Disable();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    SetStatus($"Không thể cập nhật khởi động cùng Windows: {ex.Message}", StatusSeverity.Warning);
-                }
-            }
+            _ = runtime.TrySetStartWithWindows(value, out _);
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ShowStartupConsentPrompt));
         }
     }
 
     public bool StartMinimizedToTray
     {
-        get => startMinimizedToTray;
+        get => runtime.StartMinimizedToTray;
         set
         {
-            if (!SetProperty(ref startMinimizedToTray, value))
+            if (runtime.StartMinimizedToTray == value)
                 return;
-
-            if (!suppressSaveScheduling && startupService is not null && StartWithWindows)
-            {
-                string? exePath = Environment.ProcessPath;
-                if (!string.IsNullOrWhiteSpace(exePath))
-                    startupService.Enable(exePath, value);
-            }
-
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(startMinimizedValue: value);
+            OnPropertyChanged();
         }
     }
 
     public bool EnableAnimations
     {
-        get => enableAnimations;
+        get => runtime.EnableAnimations;
         set
         {
-            if (!SetProperty(ref enableAnimations, value))
+            if (runtime.EnableAnimations == value)
                 return;
 
-            placementService.AnimationsEnabled = value;
-            if (!suppressSaveScheduling && !isApplyingProfilePreferences)
-                PersistCurrentMonitorPreferenceToProfile();
-            ScheduleSettingsSave();
+            runtime.UpdateGeneralSettings(enableAnimationsValue: value);
+            if (!isSyncingFromRuntime && SelectedMonitor is not null && SelectedLayout is not null)
+                runtime.UpdateMonitorPreference(SelectedMonitor.Monitor, SelectedLayout.Id, OuterGapDip, InnerGapDip, value, runtime.AnimationDurationMs);
+            OnPropertyChanged();
         }
-    }
-
-    public string HotkeyStatusMessage
-    {
-        get => hotkeyStatusMessage;
-        private set => SetProperty(ref hotkeyStatusMessage, value);
-    }
-
-    public string QuickLayoutHotkeyDisplay => configuredHotkeys[HotkeyAction.QuickLayout].FormatDisplay();
-    public string UndoHotkeyDisplay => configuredHotkeys[HotkeyAction.Undo].FormatDisplay();
-    public string SnapLeftHotkeyDisplay => configuredHotkeys[HotkeyAction.SnapForegroundLeft].FormatDisplay();
-    public string SnapRightHotkeyDisplay => configuredHotkeys[HotkeyAction.SnapForegroundRight].FormatDisplay();
-
-    public void RefreshSystemThemeIfActive()
-    {
-        if (SelectedThemeMode != AppThemeMode.System)
-            return;
-
-        ThemeManager.ApplyTheme(Application.Current, AppThemeMode.System);
-        ThemeChanged?.Invoke(this, AppThemeMode.System);
-    }
-
-    public void OnDisplayTopologyChanged()
-    {
-        CancelActiveOperationsForTopologyChange();
-        platform.InvalidateMonitorCache();
-        RefreshEnvironment();
-        ResolveAndApplyDisplayProfile(emitNotification: true);
-        SetStatus("Phát hiện thay đổi cấu hình màn hình; đã làm mới hồ sơ và danh sách màn hình.", StatusSeverity.Info);
-    }
-
-    public void NotifyDisplayEnvironmentEvent(string reason)
-    {
-        displayChangeCoordinator.NotifyDisplayEvent(reason);
-    }
-
-    internal DisplayProfileManager DisplayProfileManager => profileManager;
-    internal DisplayChangeCoordinator DisplayChangeCoordinator => displayChangeCoordinator;
-
-    private void CancelActiveOperationsForTopologyChange()
-    {
-        try
-        {
-            activePlacementCts?.Cancel();
-        }
-        catch
-        {
-            // Ignore cancellation race.
-        }
-        dragMoveMonitorService?.NotifyDisplayTopologyChanged();
-    }
-
-    private void OnSystemPowerModeChanged(object sender, PowerModeChangedEventArgs e)
-    {
-        if (e.Mode == PowerModes.Resume)
-            NotifyDisplayEnvironmentEvent("PowerResume");
-    }
-
-    private void OnSettledTopologyChanged(DisplayTopologySnapshot snapshot)
-    {
-        void ApplyOnUi()
-        {
-            RefreshEnvironment();
-            ResolveAndApplyDisplayProfile(emitNotification: true, precomputedTopology: snapshot);
-            ScheduleSettingsSave();
-        }
-
-        Dispatcher? d = Application.Current?.Dispatcher;
-        if (d is not null && !d.CheckAccess())
-            d.BeginInvoke((Action)ApplyOnUi);
-        else
-            ApplyOnUi();
-    }
-
-    private void ResolveAndApplyDisplayProfile(bool emitNotification, DisplayTopologySnapshot? precomputedTopology = null)
-    {
-        IReadOnlyList<MonitorInfo> monitors = precomputedTopology?.ActiveMonitors
-            ?? Monitors.Select(m => m.Monitor).ToArray();
-        DisplayTopologySnapshot topology = precomputedTopology ?? DisplayTopologyDetector.Detect(monitors);
-
-        UpdateTopologySummary(topology);
-        ProfileResolutionResult res = profileManager.ResolveForTopology(
-            topology,
-            BuildSettingsSnapshot(),
-            Layouts.Select(l => l.Definition).ToArray());
-
-        SyncProfileListToUi(res.Profile);
-
-        if (SelectedMonitor is not null)
-            ApplyMonitorPreferenceToUi(res.Profile, SelectedMonitor.Monitor);
-
-        if (emitNotification && res.ProfileChanged && NotifyOnDisplayProfileChange)
-        {
-            DisplayProfileNotificationRequested?.Invoke(
-                this,
-                ("SnapSpace — Đã chuyển hồ sơ màn hình", $"Hồ sơ: {res.Profile.Name} ({topology.DisplayName})"));
-        }
-    }
-
-    private void UpdateTopologySummary(DisplayTopologySnapshot topology)
-    {
-        var tags = new List<string> { topology.DisplayName, $"{topology.ActiveMonitors.Count} màn hình" };
-        if (topology.HasMixedDpi)
-            tags.Add("Mixed DPI");
-        if (topology.HasMixedRefreshRate)
-            tags.Add("Mixed Hz");
-        ActiveTopologySummary = string.Join(" · ", tags);
-    }
-
-    private void SyncProfileListToUi(DisplayProfile activeProfile)
-    {
-        isApplyingProfilePreferences = true;
-        try
-        {
-            DisplayProfiles.Clear();
-            foreach (DisplayProfile p in profileManager.Profiles)
-                DisplayProfiles.Add(new DisplayProfileItemViewModel(p.Id, p.Name, p.TopologyKind));
-
-            selectedDisplayProfile = DisplayProfiles.FirstOrDefault(p =>
-                string.Equals(p.Id, activeProfile.Id, StringComparison.OrdinalIgnoreCase));
-            OnPropertyChanged(nameof(SelectedDisplayProfile));
-            ActiveProfileModeBadge = AutoSwitchDisplayProfiles ? "Tự động" : "Thủ công";
-        }
-        finally
-        {
-            isApplyingProfilePreferences = false;
-        }
-    }
-
-    private void ApplyMonitorPreferenceToUi(DisplayProfile profile, MonitorInfo monitor)
-    {
-        MonitorProfilePreference pref = profileManager.GetMonitorPreference(
-            profile,
-            monitor,
-            Layouts.Select(l => l.Definition).ToArray());
-
-        isApplyingProfilePreferences = true;
-        try
-        {
-            OuterGapDip = pref.OuterGapDip;
-            InnerGapDip = pref.InnerGapDip;
-            EnableAnimations = pref.EnableAnimations;
-
-            LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
-                string.Equals(l.Id, pref.LayoutId, StringComparison.OrdinalIgnoreCase))
-                ?? Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id)
-                ?? Layouts.FirstOrDefault();
-
-            if (match is not null && !ReferenceEquals(match, SelectedLayout))
-            {
-                selectedLayout = match;
-                OnPropertyChanged(nameof(SelectedLayout));
-                RebuildZoneAssignments();
-            }
-
-            RecomputeAllPreviews();
-            OnPropertyChanged(nameof(OuterGapPx));
-            OnPropertyChanged(nameof(InnerGapPx));
-            RaiseCommandStates();
-        }
-        finally
-        {
-            isApplyingProfilePreferences = false;
-        }
-    }
-
-    private void PersistCurrentMonitorPreferenceToProfile()
-    {
-        if (profileManager.ActiveProfile is not DisplayProfile activeProfile || SelectedMonitor is null)
-            return;
-
-        profileManager.UpdateMonitorPreference(
-            activeProfile,
-            SelectedMonitor.Monitor,
-            SelectedLayout?.Id ?? BuiltInLayouts.Default.Id,
-            OuterGapDip,
-            InnerGapDip,
-            EnableAnimations,
-            150);
-    }
-
-    public HotkeyRegistrationResult UpdateHotkey(HotkeyAction action, HotkeyGesture gesture)
-    {
-        (bool isValid, string? error) = gesture.Validate();
-        if (!isValid)
-        {
-            var invalidRes = new HotkeyRegistrationResult(action, gesture, false, false, error ?? "Phím tắt không hợp lệ.");
-            HotkeyStatusMessage = invalidRes.Message;
-            SetStatus(invalidRes.Message, StatusSeverity.Warning);
-            return invalidRes;
-        }
-
-        foreach ((HotkeyAction otherAction, HotkeyGesture otherGesture) in configuredHotkeys)
-        {
-            if (otherAction != action
-                && otherGesture.BaseModifiers == gesture.BaseModifiers
-                && otherGesture.VirtualKey == gesture.VirtualKey)
-            {
-                var dupRes = new HotkeyRegistrationResult(
-                    action,
-                    gesture,
-                    false,
-                    true,
-                    $"Phím tắt {gesture.FormatDisplay()} bị trùng với thao tác {otherAction}.");
-                HotkeyStatusMessage = dupRes.Message;
-                SetStatus(dupRes.Message, StatusSeverity.Warning);
-                return dupRes;
-            }
-        }
-
-        if (hostWindowHandle != IntPtr.Zero && EnableGlobalHotkeys)
-        {
-            HotkeyRegistrationResult regResult = hotkeyService.UpdateHotkey(action, gesture);
-            if (!regResult.Succeeded)
-            {
-                HotkeyStatusMessage = regResult.Message;
-                SetStatus(regResult.Message, StatusSeverity.Warning);
-                return regResult;
-            }
-        }
-
-        configuredHotkeys[action] = gesture;
-        RaiseHotkeyDisplayProperties();
-        HotkeyStatusMessage = $"Đã cập nhật phím tắt: {gesture.FormatDisplay()}.";
-        ScheduleSettingsSave();
-        return new HotkeyRegistrationResult(action, gesture, true, false, HotkeyStatusMessage);
-    }
-
-    public void ResetHotkeysToDefaults()
-    {
-        configuredHotkeys.Clear();
-        foreach ((HotkeyAction action, HotkeyGesture gesture) in HotkeyDefaults.All)
-            configuredHotkeys[action] = gesture;
-
-        RaiseHotkeyDisplayProperties();
-        ApplyHotkeyState();
-        ScheduleSettingsSave();
-    }
-
-    private void CompleteStartupConsent(bool enableStartup)
-    {
-        hasCompletedStartupConsent = true;
-        if (enableStartup)
-            StartWithWindows = true;
-        OnPropertyChanged(nameof(ShowStartupConsentPrompt));
-        ScheduleSettingsSave();
-    }
-
-    private void RaiseHotkeyDisplayProperties()
-    {
-        OnPropertyChanged(nameof(QuickLayoutHotkeyDisplay));
-        OnPropertyChanged(nameof(UndoHotkeyDisplay));
-        OnPropertyChanged(nameof(SnapLeftHotkeyDisplay));
-        OnPropertyChanged(nameof(SnapRightHotkeyDisplay));
     }
 
     public AppThemeMode SelectedThemeMode
     {
-        get => selectedThemeMode;
+        get => runtime.ThemeMode;
         set
         {
-            if (!SetProperty(ref selectedThemeMode, value))
+            if (runtime.ThemeMode == value)
                 return;
-
-            ThemeManager.ApplyTheme(Application.Current, value);
-            ThemeChanged?.Invoke(this, value);
-            ScheduleSettingsSave();
+            runtime.UpdateTheme(value, runtime.ColorPalette);
+            OnPropertyChanged();
         }
     }
+
+    public AppColorPalette SelectedColorPalette
+    {
+        get => runtime.ColorPalette;
+        set
+        {
+            if (runtime.ColorPalette == value)
+                return;
+            runtime.UpdateTheme(runtime.ThemeMode, value);
+            OnPropertyChanged();
+        }
+    }
+
+    public string HotkeyStatusMessage => runtime.HotkeyStatusMessage;
+
+    public string QuickLayoutHotkeyDisplay => GetHotkeyDisplay(HotkeyAction.QuickLayout);
+    public string UndoHotkeyDisplay => GetHotkeyDisplay(HotkeyAction.Undo);
+    public string SnapLeftHotkeyDisplay => GetHotkeyDisplay(HotkeyAction.SnapForegroundLeft);
+    public string SnapRightHotkeyDisplay => GetHotkeyDisplay(HotkeyAction.SnapForegroundRight);
 
     public bool IsBusy
     {
         get => isBusy;
         private set
         {
-            if (!SetProperty(ref isBusy, value))
-                return;
-
-            RaiseCommandStates();
+            if (SetProperty(ref isBusy, value))
+                RaiseCommandStates();
         }
     }
 
@@ -876,8 +565,8 @@ internal sealed class MainViewModel : ObservableObject
     }
 
     public int EligibleWindowCount => Math.Max(0, WindowOptions.Count - 1);
-
     public bool HasEligibleWindows => EligibleWindowCount > 0;
+    public bool CanUndo => !IsBusy && runtime.CanUndo;
 
     public bool CanApply =>
         !IsBusy
@@ -886,289 +575,183 @@ internal sealed class MainViewModel : ObservableObject
         && !HasLayoutValidationError
         && ZoneAssignments.Any(z => z.SelectedWindow?.Identity is not null);
 
-    public bool CanUndo => !IsBusy && placementService.CanUndo;
+    public void InitializeInteraction(IntPtr windowHandle) => runtime.InitializeInteractionForHandle(windowHandle);
+    public bool HandleWindowMessage(int msg, IntPtr wParam) => runtime.HandleWindowMessage(msg, wParam);
+    public void DisposeInteraction() => Dispose();
+    public void NotifyDisplayEnvironmentEvent(string reason) => runtime.NotifyDisplayEnvironmentEvent(reason);
+    public DisplayTopologySnapshot FlushDisplayCoordinatorForTest() => runtime.FlushDisplayCoordinatorForTest();
+    public void OnDisplayTopologyChanged() => runtime.RefreshMonitorsAndTopology(emitNotification: true);
+    public void RefreshSystemThemeIfActive() => runtime.RefreshSystemThemeIfActive();
+    public void ClearStatus() => SetStatus("Chọn bố cục và cửa sổ để sắp xếp.", StatusSeverity.Info);
+    public void ApplyLoadedSettings(SettingsLoadResult loadResult) => runtime.ApplyLoadedSettings(loadResult);
+    public void MarkCloseToTrayNoticeShown() => runtime.MarkCloseToTrayNoticeShown();
+    public Task SaveSettingsNowAsync() => runtime.SaveSettingsNowAsync();
+    public void OpenQuickLayoutPopup() => runtime.OpenQuickLayoutPopup();
+    public HotkeyRegistrationResult UpdateHotkey(HotkeyAction action, HotkeyGesture gesture) => runtime.UpdateHotkey(action, gesture);
+    public void ResetHotkeysToDefaults() => runtime.ResetHotkeysToDefaults();
+
+    public void AddOrUpdateCustomLayout(LayoutDefinition definition)
+    {
+        runtime.AddOrUpdateCustomLayout(definition);
+        SyncLayoutsFromRuntime(selectLayoutId: definition.Id);
+        LayoutPresetItemViewModel? item = Layouts.FirstOrDefault(l =>
+            string.Equals(l.Id, definition.Id, StringComparison.OrdinalIgnoreCase));
+        if (item is not null)
+        {
+            selectedLayout = null;
+            SelectedLayout = item;
+        }
+    }
+
+    public Task<LayoutApplicationResult?> QuickApplyLayoutAsync(
+        MonitorInfo targetMonitor,
+        LayoutDefinition layout,
+        IReadOnlyList<ZoneWindowAssignment> assignments) =>
+        runtime.QuickApplyLayoutAsync(targetMonitor, layout, assignments);
+
+    public Task<ForegroundSnapResult> QuickSnapForegroundAsync(LayoutDefinition layout, long foregroundHandle) =>
+        runtime.SnapForegroundAsync(snapRight: false, explicitHandle: foregroundHandle);
 
     public void RefreshEnvironment()
     {
-        string? previousMonitorId = SelectedMonitor?.Monitor.Id;
-        IReadOnlyList<MonitorInfo> monitors = platform.EnumerateMonitors();
-
-        Monitors.Clear();
-        foreach (MonitorInfo monitor in monitors)
-            Monitors.Add(MonitorOptionItem.FromMonitor(monitor));
-
-        MonitorOptionItem? match = Monitors.FirstOrDefault(m =>
-            string.Equals(m.Monitor.Id, previousMonitorId, StringComparison.OrdinalIgnoreCase))
-            ?? Monitors.FirstOrDefault(m => m.Monitor.IsPrimary)
-            ?? Monitors.FirstOrDefault();
-
-        selectedMonitor = match;
-        OnPropertyChanged(nameof(SelectedMonitor));
-        OnPropertyChanged(nameof(OuterGapPx));
-        OnPropertyChanged(nameof(InnerGapPx));
-
+        runtime.RefreshMonitorsAndTopology(emitNotification: false);
         RefreshWindows();
-        RebuildZoneAssignments();
         RecomputeAllPreviews();
+        RebuildWorkspaceCanvas();
         RaiseCommandStates();
     }
 
     public void RefreshWindows()
     {
-        var previousHandles = ZoneAssignments
-            .Where(z => z.SelectedWindow?.Identity is not null)
-            .ToDictionary(z => z.ZoneIndex, z => z.SelectedWindow!.Identity!.Value.Handle);
-
-        IReadOnlyList<WindowCandidate> candidates = discoveryService.GetEligibleWindows(
-            new WindowDiscoveryOptions(IncludeMaximized: AllowRestoreMaximized));
+        IReadOnlyList<WindowCandidate> discovered = runtime.DiscoveryService.GetEligibleWindows();
+        var previousByZone = ZoneAssignments.ToDictionary(z => z.ZoneIndex, z => z.SelectedWindow?.Identity);
 
         WindowOptions.Clear();
         WindowOptions.Add(WindowOptionItem.Empty);
-
-        foreach (WindowCandidate candidate in candidates)
+        foreach (WindowCandidate entry in discovered)
         {
-            string title = string.IsNullOrWhiteSpace(candidate.Title)
-                ? $"({candidate.ClassName})"
-                : candidate.Title;
-            if (candidate.VisualState == WindowVisualState.Maximized)
-                title = $"[Phóng to] {title}";
+            string label = string.IsNullOrWhiteSpace(entry.Title)
+                ? entry.ClassName
+                : entry.Title;
+            WindowOptions.Add(new WindowOptionItem(entry.Identity, label));
+        }
 
-            WindowOptions.Add(new WindowOptionItem(candidate.Identity, title));
+        foreach (ZoneAssignmentItemViewModel zone in ZoneAssignments)
+        {
+            if (previousByZone.TryGetValue(zone.ZoneIndex, out WindowIdentity? prevId) && prevId is WindowIdentity id)
+            {
+                WindowOptionItem? match = WindowOptions.FirstOrDefault(w =>
+                    w.Identity is WindowIdentity cur && cur.Matches(id));
+                zone.SetSelectedWindowSilently(match ?? WindowOptionItem.Empty);
+            }
         }
 
         OnPropertyChanged(nameof(EligibleWindowCount));
         OnPropertyChanged(nameof(HasEligibleWindows));
-
-        foreach (ZoneAssignmentItemViewModel zone in ZoneAssignments)
-        {
-            if (previousHandles.TryGetValue(zone.ZoneIndex, out long handle))
-            {
-                WindowOptionItem found = WindowOptions.FirstOrDefault(w => w.Identity?.Handle == handle)
-                    ?? WindowOptionItem.Empty;
-                zone.SetSelectedWindowSilently(found);
-            }
-            else if (zone.SelectedWindow is null)
-            {
-                zone.SetSelectedWindowSilently(WindowOptionItem.Empty);
-            }
-        }
-
-        if (!HasEligibleWindows && StatusSeverity == StatusSeverity.Info)
-            SetStatus("Hiện chưa phát hiện cửa sổ nào đủ điều kiện sắp xếp.", StatusSeverity.Info);
-
         UpdateZoneLabels();
         RaiseCommandStates();
     }
 
     public void AutoAssignWindows()
     {
-        IReadOnlyList<WindowOptionItem> available = WindowOptions
-            .Where(w => w.Identity is not null)
-            .ToArray();
-
-        for (int i = 0; i < ZoneAssignments.Count; i++)
+        RefreshWindows();
+        WindowOptionItem[] candidates = WindowOptions.Where(w => w.Identity is not null).ToArray();
+        int idx = 0;
+        foreach (ZoneAssignmentItemViewModel zone in ZoneAssignments)
         {
-            WindowOptionItem next = i < available.Count ? available[i] : WindowOptionItem.Empty;
-            ZoneAssignments[i].SetSelectedWindowSilently(next);
+            zone.SetSelectedWindowSilently(idx < candidates.Length ? candidates[idx] : WindowOptionItem.Empty);
+            idx++;
         }
 
         UpdateZoneLabels();
         RaiseCommandStates();
+    }
 
-        if (available.Count > ZoneAssignments.Count)
-        {
-            SetStatus(
-                $"Đã gán {ZoneAssignments.Count} cửa sổ đầu tiên; còn {available.Count - ZoneAssignments.Count} cửa sổ chưa gán.",
-                StatusSeverity.Info);
-        }
-        else if (available.Count > 0)
-        {
-            SetStatus($"Đã tự động gán {available.Count} cửa sổ vào bố cục.", StatusSeverity.Info);
-        }
+    public void AssignWindowToZone(int zoneIndex, WindowOptionItem? windowOption)
+    {
+        ZoneAssignmentItemViewModel? zone = ZoneAssignments.FirstOrDefault(z => z.ZoneIndex == zoneIndex);
+        if (zone is null)
+            return;
+
+        zone.SelectedWindow = windowOption ?? WindowOptionItem.Empty;
     }
 
     public void ResetGaps()
     {
         OuterGapDip = LayoutDefaults.OuterGapDip;
         InnerGapDip = LayoutDefaults.InnerGapDip;
+        SetStatus("Đã đặt lại khoảng cách mặc định (14 / 12 DIP).", StatusSeverity.Info);
     }
 
-    public void ClearStatus()
+    internal async Task ApplyAsync()
     {
-        SetStatus("Sẵn sàng.", StatusSeverity.Info);
-    }
+        if (!CanApply || SelectedMonitor is null || SelectedLayout is null)
+            return;
 
-    public void ApplyLoadedSettings(SettingsLoadResult loadResult)
-    {
-        ArgumentNullException.ThrowIfNull(loadResult);
-        isSettingsWriteProtected = loadResult.IsWriteProtectedForNewerSchema;
-        AppSettings s = loadResult.Settings;
+        ZoneWindowAssignment[] assignments = ZoneAssignments
+            .Where(z => z.SelectedWindow?.Identity is not null)
+            .Select(z => new ZoneWindowAssignment(z.ZoneIndex, z.SelectedWindow!.Identity!.Value))
+            .ToArray();
 
-        suppressSaveScheduling = true;
+        if (assignments.Length == 0)
+        {
+            SetStatus("Hãy chọn ít nhất một cửa sổ để sắp xếp.", StatusSeverity.Warning);
+            return;
+        }
+
+        IsBusy = true;
         try
         {
-            // Restore built-ins first, then append valid custom presets.
-            Layouts.Clear();
-            foreach (LayoutDefinition builtIn in BuiltInLayouts.All)
-                Layouts.Add(new LayoutPresetItemViewModel(builtIn));
+            var gaps = new GapSettings(OuterGapDip, InnerGapDip);
+            LayoutApplicationResult result = await runtime.ApplyLayoutAsync(
+                SelectedMonitor.Monitor,
+                SelectedLayout.Definition,
+                gaps,
+                assignments,
+                EnableAnimations);
 
-            (IReadOnlyList<LayoutDefinition> customPresets, IReadOnlyList<string> presetWarnings) =
-                LayoutPresetManager.LoadCustomPresets(s.CustomLayouts);
-            foreach (LayoutDefinition custom in customPresets)
-                Layouts.Add(new LayoutPresetItemViewModel(custom));
-
-            preferredLayoutByMonitor.Clear();
-            foreach ((string monId, string layId) in s.PreferredLayoutByMonitor)
-                preferredLayoutByMonitor[monId] = layId;
-
-            if (Enum.TryParse<AppThemeMode>(s.ThemeMode, true, out AppThemeMode theme))
-                SelectedThemeMode = theme;
-
-            OuterGapDip = s.OuterGapDip;
-            InnerGapDip = s.InnerGapDip;
-
-            string initialLayoutId = SelectedMonitor is not null
-                ? LayoutPresetManager.ResolvePreferredLayoutId(
-                    SelectedMonitor.Monitor.Id,
-                    preferredLayoutByMonitor,
-                    Layouts.Select(l => l.Definition).ToArray(),
-                    s.SelectedLayoutId)
-                : s.SelectedLayoutId;
-
-            LayoutPresetItemViewModel? layoutMatch = Layouts.FirstOrDefault(l =>
-                string.Equals(l.Id, initialLayoutId, StringComparison.OrdinalIgnoreCase))
-                ?? Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id)
-                ?? Layouts[0];
-            SelectedLayout = layoutMatch;
-
-            AllowRestoreMaximized = s.AllowRestoreMaximized;
-            CloseToTray = s.CloseToTray;
-            HasShownCloseToTrayNotice = s.HasShownCloseToTrayNotice;
-            hasCompletedStartupConsent = s.HasCompletedStartupConsent;
-            StartMinimizedToTray = s.StartMinimizedToTray;
-            EnableAnimations = s.EnableAnimations;
-            EnableGlobalHotkeys = s.EnableGlobalHotkeys;
-            EnableShiftDragOverlay = s.EnableShiftDragOverlay;
-            AutoSwitchDisplayProfiles = s.AutoSwitchDisplayProfiles;
-            NotifyOnDisplayProfileChange = s.NotifyOnDisplayProfileChange;
-            profileManager.LoadFromSettings(s);
-
-            configuredHotkeys.Clear();
-            foreach ((HotkeyAction action, HotkeyGesture defGesture) in HotkeyDefaults.All)
+            if (!result.ValidationSucceeded || result.PlacementResult is null)
             {
-                if (loadResult.Status != SettingsLoadStatus.FallbackToDefaults
-                    && s.Hotkeys.TryGetValue(action.ToString(), out HotkeyGestureDto? dto))
-                {
-                    HotkeyGesture candidate = dto.ToGesture();
-                    configuredHotkeys[action] = candidate.Validate().IsValid ? candidate : defGesture;
-                }
-                else
-                {
-                    configuredHotkeys[action] = defGesture;
-                }
+                SetStatus(result.ErrorMessage ?? "Không thể áp dụng bố cục.", StatusSeverity.Error);
+                return;
             }
-            RaiseHotkeyDisplayProperties();
-            OnPropertyChanged(nameof(ShowStartupConsentPrompt));
 
-            if (presetWarnings.Count > 0 && string.IsNullOrWhiteSpace(loadResult.WarningMessage))
-                SetStatus($"Một số bố cục tùy chỉnh bị lỗi đã được bỏ qua ({presetWarnings.Count}).", StatusSeverity.Warning);
+            IReadOnlyList<WindowPlacementOutcome> outcomes = result.PlacementResult.Outcomes;
+            int exactCount = outcomes.Count(o => o.Status == PlacementStatus.ExactSuccess);
+            int partialCount = outcomes.Count(o => o.Status == PlacementStatus.PartialOrDegraded);
+            int failedOrSkipped = outcomes.Count - exactCount - partialCount;
+
+            if (failedOrSkipped == 0 && partialCount == 0)
+                SetStatus($"Đã sắp xếp thành công {exactCount} cửa sổ theo bố cục {SelectedLayout.Name}.", StatusSeverity.Success);
+            else if (exactCount + partialCount > 0)
+                SetStatus($"Đã đặt {exactCount + partialCount}/{outcomes.Count} cửa sổ ({failedOrSkipped} bỏ qua/lỗi).", StatusSeverity.Warning);
+            else
+                SetStatus("Không đặt được cửa sổ nào; các cửa sổ không đủ điều kiện hoặc đã bị từ chối.", StatusSeverity.Warning);
         }
         finally
         {
-            suppressSaveScheduling = false;
+            IsBusy = false;
+            RefreshWindows();
+            RaiseCommandStates();
         }
-
-        ResolveAndApplyDisplayProfile(emitNotification: false);
-        RecomputeAllPreviews();
-        RaiseCommandStates();
-
-        if (!string.IsNullOrWhiteSpace(loadResult.WarningMessage))
-            SetStatus(loadResult.WarningMessage, StatusSeverity.Warning);
     }
 
-    public void MarkCloseToTrayNoticeShown()
+    internal async Task UndoAsync()
     {
-        if (HasShownCloseToTrayNotice)
+        if (IsBusy)
             return;
 
-        HasShownCloseToTrayNotice = true;
-        ScheduleSettingsSave();
-    }
-
-    public async Task SaveSettingsNowAsync()
-    {
-        if (settingsStore is null || isSettingsWriteProtected)
-            return;
-
-        saveDebounceTimer?.Stop();
-        AppSettings snapshot = BuildSettingsSnapshot();
-        SettingsSaveResult saveResult = await settingsStore.SaveAsync(snapshot).ConfigureAwait(false);
-        if (!saveResult.Succeeded && !string.IsNullOrWhiteSpace(saveResult.ErrorMessage))
+        IsBusy = true;
+        try
         {
-            Application.Current?.Dispatcher.BeginInvoke(() =>
-                SetStatus(saveResult.ErrorMessage, StatusSeverity.Warning));
+            await runtime.UndoAsync();
         }
-    }
-
-    private AppSettings BuildSettingsSnapshot() =>
-        new()
+        finally
         {
-            SchemaVersion = AppSettings.CurrentSchemaVersion,
-            ThemeMode = SelectedThemeMode.ToString(),
-            OuterGapDip = OuterGapDip,
-            InnerGapDip = InnerGapDip,
-            SelectedLayoutId = SelectedLayout?.Id ?? BuiltInLayouts.Default.Id,
-            AllowRestoreMaximized = AllowRestoreMaximized,
-            CloseToTray = CloseToTray,
-            HasShownCloseToTrayNotice = HasShownCloseToTrayNotice,
-            HasCompletedStartupConsent = hasCompletedStartupConsent,
-            StartMinimizedToTray = StartMinimizedToTray,
-            EnableAnimations = EnableAnimations,
-            AnimationDurationMs = 150,
-            EnableGlobalHotkeys = EnableGlobalHotkeys,
-            EnableShiftDragOverlay = EnableShiftDragOverlay,
-            AutoSwitchDisplayProfiles = AutoSwitchDisplayProfiles,
-            NotifyOnDisplayProfileChange = NotifyOnDisplayProfileChange,
-            ManualDisplayProfileId = profileManager.ManualProfileId,
-            LastActiveDisplayProfileId = profileManager.ActiveProfileId,
-            DisplayProfiles = profileManager.ExportToDtos(),
-            Hotkeys = configuredHotkeys.ToDictionary(
-                kvp => kvp.Key.ToString(),
-                kvp => HotkeyGestureDto.FromGesture(kvp.Value),
-                StringComparer.OrdinalIgnoreCase),
-            PreferredLayoutByMonitor = new Dictionary<string, string>(preferredLayoutByMonitor, StringComparer.OrdinalIgnoreCase),
-            CustomLayouts = Layouts
-                .Where(l => !l.Definition.IsBuiltIn)
-                .Select(l => LayoutPresetManager.ToDto(l.Definition))
-                .ToList()
-        };
-
-    public void AddOrUpdateCustomLayout(LayoutDefinition definition)
-    {
-        ArgumentNullException.ThrowIfNull(definition);
-        if (definition.IsBuiltIn)
-            throw new InvalidOperationException("Cannot overwrite a built-in layout.");
-
-        int existingIdx = -1;
-        for (int i = 0; i < Layouts.Count; i++)
-        {
-            if (string.Equals(Layouts[i].Id, definition.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                existingIdx = i;
-                break;
-            }
+            IsBusy = false;
+            RefreshWindows();
+            RaiseCommandStates();
         }
-
-        var item = new LayoutPresetItemViewModel(definition);
-        if (existingIdx >= 0)
-            Layouts[existingIdx] = item;
-        else
-            Layouts.Add(item);
-
-        SelectedLayout = item;
-        RecomputeAllPreviews();
-        ScheduleSettingsSave();
-        SetStatus($"Đã lưu bố cục tùy chỉnh \"{definition.Name}\".", StatusSeverity.Success);
     }
 
     public void DuplicateSelectedLayout()
@@ -1176,10 +759,11 @@ internal sealed class MainViewModel : ObservableObject
         if (SelectedLayout is null)
             return;
 
-        LayoutDefinition copy = LayoutPresetManager.Duplicate(
+        LayoutDefinition clone = LayoutPresetManager.Duplicate(
             SelectedLayout.Definition,
             Layouts.Select(l => l.Definition));
-        AddOrUpdateCustomLayout(copy);
+        AddOrUpdateCustomLayout(clone);
+        SetStatus($"Đã tạo bản sao bố cục \"{clone.Name}\".", StatusSeverity.Success);
     }
 
     public bool DeleteSelectedCustomLayout()
@@ -1189,21 +773,20 @@ internal sealed class MainViewModel : ObservableObject
 
         string removedId = SelectedLayout.Id;
         string removedName = SelectedLayout.Name;
-        Layouts.Remove(SelectedLayout);
+        if (!runtime.RemoveCustomLayout(removedId))
+            return false;
 
-        foreach (string key in preferredLayoutByMonitor
-            .Where(kvp => string.Equals(kvp.Value, removedId, StringComparison.OrdinalIgnoreCase))
-            .Select(kvp => kvp.Key)
-            .ToArray())
-        {
-            preferredLayoutByMonitor.Remove(key);
-        }
-
-        SelectedLayout = Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id) ?? Layouts[0];
-        RecomputeAllPreviews();
-        ScheduleSettingsSave();
-        SetStatus($"Đã xóa bố cục \"{removedName}\".", StatusSeverity.Info);
+        SyncLayoutsFromRuntime(selectLayoutId: BuiltInLayouts.Default.Id);
+        SetStatus($"Đã xóa bố cục tùy chỉnh \"{removedName}\".", StatusSeverity.Info);
         return true;
+    }
+
+    public void SelectMonitor(MonitorInfo monitor)
+    {
+        MonitorOptionItem? match = Monitors.FirstOrDefault(m =>
+            string.Equals(m.Monitor.Id, monitor.Id, StringComparison.OrdinalIgnoreCase));
+        if (match is not null)
+            SelectedMonitor = match;
     }
 
     private void OpenCreateCustomLayoutDialog()
@@ -1214,13 +797,17 @@ internal sealed class MainViewModel : ObservableObject
         var dialog = new CustomLayoutEditorWindow(
             SelectedMonitor.Monitor,
             new GapSettings(OuterGapDip, InnerGapDip),
-            SelectedThemeMode)
+            SelectedThemeMode,
+            null)
         {
             Owner = Application.Current?.MainWindow
         };
 
         if (dialog.ShowDialog() == true && dialog.ResultDefinition is not null)
+        {
             AddOrUpdateCustomLayout(dialog.ResultDefinition);
+            SetStatus($"Đã lưu bố cục tùy chỉnh \"{dialog.ResultDefinition.Name}\".", StatusSeverity.Success);
+        }
     }
 
     private void OpenEditCustomLayoutDialog()
@@ -1238,7 +825,10 @@ internal sealed class MainViewModel : ObservableObject
         };
 
         if (dialog.ShowDialog() == true && dialog.ResultDefinition is not null)
+        {
             AddOrUpdateCustomLayout(dialog.ResultDefinition);
+            SetStatus($"Đã cập nhật bố cục \"{dialog.ResultDefinition.Name}\".", StatusSeverity.Success);
+        }
     }
 
     private void ConfirmAndDeleteSelectedCustomLayout()
@@ -1247,6 +837,7 @@ internal sealed class MainViewModel : ObservableObject
             return;
 
         MessageBoxResult confirm = MessageBox.Show(
+            Application.Current?.MainWindow,
             $"Bạn có chắc muốn xóa bố cục tùy chỉnh \"{SelectedLayout.Name}\"?",
             "Xác nhận xóa bố cục",
             MessageBoxButton.YesNo,
@@ -1256,378 +847,176 @@ internal sealed class MainViewModel : ObservableObject
             DeleteSelectedCustomLayout();
     }
 
-    private void ScheduleSettingsSave()
+    private void SyncAllFromRuntime()
     {
-        if (suppressSaveScheduling || settingsStore is null || isSettingsWriteProtected)
-            return;
-
-        if (saveDebounceTimer is not null)
+        isSyncingFromRuntime = true;
+        try
         {
-            saveDebounceTimer.Stop();
-            saveDebounceTimer.Start();
+            SyncLayoutsFromRuntime(selectLayoutId: runtime.SelectedLayoutId);
+            SyncMonitorsFromRuntime();
+            SyncProfilesFromRuntime();
+
+            if (SelectedMonitor is not null)
+                ApplyMonitorPreferenceToUi(SelectedMonitor.Monitor);
+
+            RebuildZoneAssignments();
         }
-    }
+        finally
+        {
+            isSyncingFromRuntime = false;
+        }
 
-    public void InitializeInteraction(IntPtr windowHandle)
-    {
-        hostWindowHandle = windowHandle;
-        ApplyHotkeyState();
-        ApplyDragMonitorState();
-    }
-
-    public bool HandleWindowMessage(int msg, IntPtr wParam)
-    {
-        if (msg == 0x0312) // WM_HOTKEY
-            return hotkeyService.HandleHotkeyMessage(wParam.ToInt32());
-
-        return false;
-    }
-
-    public void DisposeInteraction()
-    {
-        SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
-        displayChangeCoordinator.Dispose();
-
-        systemThemeSubscription?.Dispose();
-        systemThemeSubscription = null;
-
-        hotkeyService.HotkeyPressed -= OnHotkeyPressed;
-        hotkeyService.Dispose();
-
-        dragMoveMonitorService?.Dispose();
-        dragMoveMonitorService = null;
-
-        zoneOverlayWindow?.Close();
-        zoneOverlayWindow = null;
-
-        quickLayoutWindow?.Close();
-        quickLayoutWindow = null;
-    }
-
-    public void OpenQuickLayoutPopup()
-    {
-        long fg = platform.GetForegroundWindowHandle();
-        RefreshEnvironment();
         RecomputeAllPreviews();
-
-        MonitorInfo? fgMonitor = fg != 0 ? platform.GetMonitorForWindow(fg) : null;
-        MonitorOptionItem? initialMonitor = fgMonitor is not null
-            ? Monitors.FirstOrDefault(m => string.Equals(m.Monitor.Id, fgMonitor.Id, StringComparison.OrdinalIgnoreCase))
-            : SelectedMonitor;
-
-        bool fgEligible = fg != 0 && WindowOptions.Any(w => w.Identity?.Handle == fg);
-
-        quickLayoutWindow ??= new QuickLayoutWindow();
-        quickLayoutWindow.OpenForSelection(
-            fg,
-            Monitors,
-            initialMonitor,
-            Layouts,
-            SelectedLayout,
-            WindowOptions,
-            fgEligible,
-            (monitor, layout, assignments) => QuickApplyLayoutAsync(monitor, layout, assignments),
-            UndoAsync);
-    }
-
-    private void ApplyHotkeyState()
-    {
-        if (hostWindowHandle == IntPtr.Zero)
-            return;
-
-        if (!EnableGlobalHotkeys)
-        {
-            hotkeyService.UnregisterAll();
-            HotkeyStatusMessage = "Phím tắt toàn cục đang tắt.";
-            return;
-        }
-
-        IReadOnlyList<HotkeyRegistrationResult> results = hotkeyService.RegisterAll(
-            hostWindowHandle.ToInt64(),
-            configuredHotkeys);
-
-        HotkeyRegistrationResult[] conflicts = results.Where(r => !r.Succeeded).ToArray();
-        HotkeyStatusMessage = conflicts.Length == 0
-            ? $"Đã kích hoạt phím tắt: {QuickLayoutHotkeyDisplay}, {UndoHotkeyDisplay}, {SnapLeftHotkeyDisplay}, {SnapRightHotkeyDisplay}."
-            : $"Một số phím tắt bị xung đột: {string.Join("; ", conflicts.Select(c => c.Message))}";
-    }
-
-    private void ApplyDragMonitorState()
-    {
-        if (hostWindowHandle == IntPtr.Zero)
-            return;
-
-        if (!EnableShiftDragOverlay)
-        {
-            dragMoveMonitorService?.Stop();
-            zoneOverlayWindow?.HideOverlay();
-            return;
-        }
-
-        dragMoveMonitorService ??= new DragMoveMonitorService(
-            platform,
-            discoveryService,
-            placementService,
-            () => (SelectedLayout?.Definition ?? BuiltInLayouts.Default, new GapSettings(OuterGapDip, InnerGapDip)),
-            OnDragOverlayUpdated);
-
-        if (!dragMoveMonitorService.IsRunning)
-            _ = dragMoveMonitorService.Start();
-    }
-
-    private void OnDragOverlayUpdated(DragOverlayUpdate update)
-    {
-        Dispatcher? dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null)
-            return;
-
-        if (dispatcher.CheckAccess())
-        {
-            ApplyDragOverlayUpdate(update);
-            return;
-        }
-
-        dispatcher.BeginInvoke(DispatcherPriority.Send, () => ApplyDragOverlayUpdate(update));
-    }
-
-    private void ApplyDragOverlayUpdate(DragOverlayUpdate update)
-    {
-        if (update.SequenceId < Volatile.Read(ref lastAppliedOverlaySequence))
-            return;
-
-        Volatile.Write(ref lastAppliedOverlaySequence, update.SequenceId);
-
-        if (!update.ShowOverlay || update.Monitor is null || update.Layout is null)
-        {
-            zoneOverlayWindow?.HideOverlay();
-            return;
-        }
-
-        zoneOverlayWindow ??= new ZoneOverlayWindow();
-        zoneOverlayWindow.ShowOverlay(update.Monitor.WorkArea, update.Layout, update.HoveredZoneIndex);
-    }
-
-    private async void OnHotkeyPressed(object? sender, HotkeyAction action)
-    {
-        switch (action)
-        {
-            case HotkeyAction.QuickLayout:
-                OpenQuickLayoutPopup();
-                break;
-
-            case HotkeyAction.Undo:
-                await UndoAsync();
-                break;
-
-            case HotkeyAction.SnapForegroundLeft:
-                await SnapForegroundAsync(snapRight: false);
-                break;
-
-            case HotkeyAction.SnapForegroundRight:
-                await SnapForegroundAsync(snapRight: true);
-                break;
-        }
-    }
-
-    private async Task SnapForegroundAsync(bool snapRight)
-    {
-        long fg = platform.GetForegroundWindowHandle();
-        LayoutDefinition layout = SelectedLayout?.Definition ?? BuiltInLayouts.Default;
-        var gaps = new GapSettings(OuterGapDip, InnerGapDip);
-        ForegroundSnapResult res = await foregroundSnapService.SnapForegroundAsync(
-            fg,
-            layout,
-            gaps,
-            snapRight,
-            AllowRestoreMaximized);
-
-        SetStatus(res.Message, res.Succeeded ? StatusSeverity.Success : StatusSeverity.Warning);
-        RefreshWindows();
+        RebuildWorkspaceCanvas();
+        RaiseHotkeyDisplayProperties();
+        RaiseAllSettingsProperties();
         RaiseCommandStates();
     }
 
-    internal async Task<LayoutApplicationResult?> QuickApplyLayoutAsync(
-        MonitorInfo targetMonitor,
-        LayoutDefinition layout,
-        IReadOnlyList<ZoneWindowAssignment> assignments)
+    private void SyncLayoutsFromRuntime(string? selectLayoutId)
     {
-        ArgumentNullException.ThrowIfNull(targetMonitor);
-        ArgumentNullException.ThrowIfNull(layout);
-        ArgumentNullException.ThrowIfNull(assignments);
+        IReadOnlyList<LayoutDefinition> defs = runtime.GetLayoutsSnapshot();
+        Layouts.Clear();
+        foreach (LayoutDefinition d in defs)
+            Layouts.Add(new LayoutPresetItemViewModel(d));
 
-        SelectedMonitor = Monitors.FirstOrDefault(m =>
-            string.Equals(m.Monitor.Id, targetMonitor.Id, StringComparison.OrdinalIgnoreCase)) ?? SelectedMonitor;
-        SelectedLayout = Layouts.FirstOrDefault(l => l.Id == layout.Id) ?? SelectedLayout;
+        LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
+            !string.IsNullOrWhiteSpace(selectLayoutId)
+            && string.Equals(l.Id, selectLayoutId, StringComparison.OrdinalIgnoreCase))
+            ?? Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id)
+            ?? Layouts.FirstOrDefault();
 
-        if (assignments.Count == 0)
-        {
-            SetStatus("Quick Layout: Không có cửa sổ nào được chọn; không di chuyển cửa sổ nào.", StatusSeverity.Warning);
-            return null;
-        }
-
-        IsBusy = true;
-        var cts = new CancellationTokenSource();
-        activePlacementCts?.Dispose();
-        activePlacementCts = cts;
-        try
-        {
-            var gaps = new GapSettings(OuterGapDip, InnerGapDip);
-            LayoutApplicationResult result = await layoutApplicationService.ApplyLayoutAsync(
-                targetMonitor,
-                layout,
-                gaps,
-                assignments,
-                allowRestoreMaximized: AllowRestoreMaximized,
-                cancellationToken: cts.Token,
-                enableAnimationOverride: EnableAnimations);
-
-            if (!result.ValidationSucceeded || result.PlacementResult is null)
-            {
-                SetStatus(result.ErrorMessage ?? "Quick Layout: Không thể áp dụng bố cục.", StatusSeverity.Error);
-                return result;
-            }
-
-            int okCount = result.PlacementResult.Outcomes.Count(o =>
-                o.Status is PlacementStatus.ExactSuccess or PlacementStatus.PartialOrDegraded);
-            SetStatus(
-                okCount > 0
-                    ? $"Quick Layout ({layout.Name}): Đã sắp xếp {okCount}/{assignments.Count} cửa sổ."
-                    : "Quick Layout: Không có cửa sổ nào được đặt thành công.",
-                okCount == assignments.Count ? StatusSeverity.Success : StatusSeverity.Warning);
-            return result;
-        }
-        finally
-        {
-            IsBusy = false;
-            RefreshWindows();
-            RaiseCommandStates();
-        }
+        selectedLayout = match;
+        OnPropertyChanged(nameof(SelectedLayout));
     }
 
-    internal async Task<ForegroundSnapResult> QuickSnapForegroundAsync(LayoutDefinition layout, long foregroundHandle)
+    private void SyncMonitorsFromRuntime()
     {
-        var gaps = new GapSettings(OuterGapDip, InnerGapDip);
-        ForegroundSnapResult snap = await foregroundSnapService.SnapForegroundAsync(
-            foregroundHandle,
-            layout,
-            gaps,
-            snapRight: false,
-            AllowRestoreMaximized);
+        string? prevMonitorId = SelectedMonitor?.Monitor.Id;
+        Monitors.Clear();
+        foreach (MonitorInfo m in runtime.CurrentMonitors)
+            Monitors.Add(MonitorOptionItem.FromMonitor(m));
 
-        SetStatus(snap.Message, snap.Succeeded ? StatusSeverity.Success : StatusSeverity.Warning);
-        RefreshWindows();
-        RaiseCommandStates();
-        return snap;
+        MonitorOptionItem? next = Monitors.FirstOrDefault(m =>
+            !string.IsNullOrWhiteSpace(prevMonitorId)
+            && string.Equals(m.Monitor.Id, prevMonitorId, StringComparison.OrdinalIgnoreCase))
+            ?? Monitors.FirstOrDefault(m => m.Monitor.IsPrimary)
+            ?? Monitors.FirstOrDefault();
+
+        selectedMonitor = next;
+        OnPropertyChanged(nameof(SelectedMonitor));
+        OnPropertyChanged(nameof(SelectedMonitorTitle));
+        OnPropertyChanged(nameof(SelectedMonitorSpecs));
+
+        DisplayTopologySnapshot topology = runtime.CurrentTopology;
+        var tags = new List<string> { topology.DisplayName, $"{topology.ActiveMonitors.Count} màn hình" };
+        if (topology.HasMixedDpi) tags.Add("Mixed DPI");
+        if (topology.HasMixedRefreshRate) tags.Add("Mixed Hz");
+        ActiveTopologySummary = string.Join(" · ", tags);
     }
 
-    internal async Task ApplyAsync()
+    private void SyncProfilesFromRuntime()
     {
-        if (!CanApply || SelectedMonitor is null || SelectedLayout is null)
-            return;
+        DisplayProfiles.Clear();
+        foreach (DisplayProfile p in runtime.ProfileManager.Profiles)
+            DisplayProfiles.Add(new DisplayProfileItemViewModel(p.Id, p.Name, p.TopologyKind));
 
-        var assignments = ZoneAssignments
-            .Where(z => z.SelectedWindow?.Identity is not null)
-            .Select(z => new ZoneWindowAssignment(z.ZoneIndex, z.SelectedWindow!.Identity!.Value))
-            .ToArray();
+        string? activeId = runtime.ProfileManager.ActiveProfileId;
+        selectedDisplayProfile = DisplayProfiles.FirstOrDefault(p =>
+            string.Equals(p.Id, activeId, StringComparison.OrdinalIgnoreCase));
+        OnPropertyChanged(nameof(SelectedDisplayProfile));
+        ActiveProfileModeBadge = runtime.AutoSwitchDisplayProfiles ? "Tự động" : "Thủ công";
+    }
 
-        if (assignments.Length == 0)
-        {
-            SetStatus("Vui lòng chọn ít nhất một cửa sổ trước khi áp dụng.", StatusSeverity.Warning);
-            return;
-        }
-
-        IsBusy = true;
-        var cts = new CancellationTokenSource();
-        activePlacementCts?.Dispose();
-        activePlacementCts = cts;
+    private void ApplyMonitorPreferenceToUi(MonitorInfo monitor)
+    {
+        MonitorPlacementContext ctx = runtime.ResolveEffectiveContext(monitor);
+        bool prevSync = isSyncingFromRuntime;
+        isSyncingFromRuntime = true;
         try
         {
-            var gaps = new GapSettings(OuterGapDip, InnerGapDip);
-            LayoutApplicationResult result = await layoutApplicationService.ApplyLayoutAsync(
-                SelectedMonitor.Monitor,
-                SelectedLayout.Definition,
-                gaps,
-                assignments,
-                allowRestoreMaximized: AllowRestoreMaximized,
-                cancellationToken: cts.Token,
-                enableAnimationOverride: EnableAnimations);
+            outerGapDip = ctx.Gaps.OuterGapDip;
+            innerGapDip = ctx.Gaps.InnerGapDip;
+            OnPropertyChanged(nameof(OuterGapDip));
+            OnPropertyChanged(nameof(InnerGapDip));
+            OnPropertyChanged(nameof(OuterGapPx));
+            OnPropertyChanged(nameof(InnerGapPx));
+            OnPropertyChanged(nameof(EnableAnimations));
 
-            if (!result.ValidationSucceeded || result.PlacementResult is null)
-            {
-                SetStatus(result.ErrorMessage ?? "Không thể áp dụng bố cục.", StatusSeverity.Error);
-                return;
-            }
+            LayoutPresetItemViewModel? match = Layouts.FirstOrDefault(l =>
+                string.Equals(l.Id, ctx.Layout.Id, StringComparison.OrdinalIgnoreCase))
+                ?? Layouts.FirstOrDefault(l => l.Id == BuiltInLayouts.Default.Id)
+                ?? Layouts.FirstOrDefault();
 
-            BatchPlacementResult batch = result.PlacementResult;
-            int exactCount = batch.Outcomes.Count(o => o.Status == PlacementStatus.ExactSuccess);
-            int partialCount = batch.Outcomes.Count(o => o.Status == PlacementStatus.PartialOrDegraded);
-            int skippedOrFailed = batch.Outcomes.Count - exactCount - partialCount;
-
-            if (skippedOrFailed == 0 && partialCount == 0)
+            if (match is not null && !ReferenceEquals(match, SelectedLayout))
             {
-                SetStatus($"Đã sắp xếp thành công {exactCount} cửa sổ theo bố cục {SelectedLayout.Name}.", StatusSeverity.Success);
-            }
-            else if (exactCount + partialCount > 0)
-            {
-                string detail = batch.Outcomes
-                    .Where(o => o.Status is PlacementStatus.Skipped or PlacementStatus.Failed or PlacementStatus.PartialOrDegraded)
-                    .Select(o => o.ReasonCode.ToString())
-                    .Distinct()
-                    .Aggregate((a, b) => $"{a}, {b}");
-                SetStatus(
-                    $"Áp dụng hoàn tất một phần: {exactCount} chính xác, {partialCount} giới hạn, {skippedOrFailed} bỏ qua/lỗi ({detail}).",
-                    StatusSeverity.Warning);
-            }
-            else
-            {
-                SetStatus("Không có cửa sổ nào được đặt thành công (cửa sổ có thể đã đóng hoặc bị từ chối quyền).", StatusSeverity.Error);
+                selectedLayout = match;
+                OnPropertyChanged(nameof(SelectedLayout));
+                RebuildZoneAssignments();
             }
         }
         finally
         {
-            IsBusy = false;
-            RefreshWindows();
-            RaiseCommandStates();
+            isSyncingFromRuntime = prevSync;
         }
     }
 
-    internal async Task UndoAsync()
+    private void RebuildWorkspaceCanvas()
     {
-        if (!CanUndo)
+        WorkspaceMonitors.Clear();
+        IReadOnlyList<MonitorInfo> monitors = runtime.CurrentMonitors;
+        if (monitors.Count == 0)
             return;
 
-        IsBusy = true;
-        try
-        {
-            UndoTransactionResult? undo = await placementService.UndoLastAsync();
-            if (undo is null)
-            {
-                SetStatus("Không có thao tác nào để hoàn tác.", StatusSeverity.Info);
-                return;
-            }
+        int minX = monitors.Min(m => m.MonitorBounds.Left);
+        int minY = monitors.Min(m => m.MonitorBounds.Top);
+        int maxX = monitors.Max(m => m.MonitorBounds.Right);
+        int maxY = monitors.Max(m => m.MonitorBounds.Bottom);
 
-            int okCount = undo.Outcomes.Count(o => o.Status == PlacementStatus.ExactSuccess);
-            int total = undo.Outcomes.Count;
-            if (okCount == total)
-            {
-                SetStatus($"Đã hoàn tác vị trí của {okCount} cửa sổ.", StatusSeverity.Success);
-            }
-            else
-            {
-                SetStatus($"Hoàn tác một phần: {okCount}/{total} cửa sổ được khôi phục.", StatusSeverity.Warning);
-            }
-        }
-        finally
+        double totalW = Math.Max(1, maxX - minX);
+        double totalH = Math.Max(1, maxY - minY);
+        const double canvasTargetW = 540.0;
+        const double canvasTargetH = 250.0;
+        double scale = Math.Min(canvasTargetW / totalW, canvasTargetH / totalH);
+
+        double usedW = totalW * scale;
+        double usedH = totalH * scale;
+        double offsetX = (canvasTargetW - usedW) / 2.0;
+        double offsetY = (canvasTargetH - usedH) / 2.0;
+
+        foreach (MonitorInfo m in monitors)
         {
-            IsBusy = false;
-            RefreshWindows();
-            RaiseCommandStates();
+            bool isSel = SelectedMonitor is not null && string.Equals(SelectedMonitor.Monitor.Id, m.Id, StringComparison.OrdinalIgnoreCase);
+            MonitorPlacementContext ctx = isSel && SelectedLayout is not null
+                ? new MonitorPlacementContext(SelectedLayout.Definition, new GapSettings(OuterGapDip, InnerGapDip), EnableAnimations, runtime.AnimationDurationMs)
+                : runtime.ResolveEffectiveContext(m);
+
+            LayoutComputationResult comp = LayoutEngine.Compute(ctx.Layout, ctx.Gaps, m.WorkArea, m.Dpi);
+            int dpiPct = (int)Math.Round(m.Dpi.DpiX * 100.0 / SnapSpace.Core.Geometry.DpiScale.StandardDpi);
+            string hz = m.RefreshRateHz > 0 ? $"{(int)Math.Round(m.RefreshRateHz)} Hz" : "? Hz";
+            string title = !string.IsNullOrWhiteSpace(m.FriendlyName) ? m.FriendlyName : m.DeviceName;
+            string resText = $"{m.WorkArea.Width}×{m.WorkArea.Height}";
+            string metrics = $"{dpiPct}% · {hz}";
+
+            WorkspaceMonitors.Add(new WorkspaceMonitorCanvasItem(
+                m,
+                title,
+                resText,
+                metrics,
+                ctx.Layout.Name,
+                m.IsPrimary,
+                isSel,
+                offsetX + (m.MonitorBounds.Left - minX) * scale,
+                offsetY + (m.MonitorBounds.Top - minY) * scale,
+                Math.Max(70.0, m.MonitorBounds.Width * scale),
+                Math.Max(46.0, m.MonitorBounds.Height * scale),
+                comp.IsSuccess ? comp.Layout : null));
         }
     }
 
     private void RebuildZoneAssignments()
     {
-        var previousByZone = ZoneAssignments.ToDictionary(z => z.ZoneIndex, z => z.SelectedWindow);
+        var previous = ZoneAssignments.ToDictionary(z => z.ZoneIndex, z => z.SelectedWindow);
         ZoneAssignments.Clear();
 
         if (SelectedLayout is null)
@@ -1635,18 +1024,17 @@ internal sealed class MainViewModel : ObservableObject
 
         for (int i = 0; i < SelectedLayout.ZoneCount; i++)
         {
-            var item = new ZoneAssignmentItemViewModel(i, OnZoneWindowSelectionChanged);
-            WindowOptionItem initial = previousByZone.TryGetValue(i, out WindowOptionItem? prev) && prev is not null
-                ? prev
-                : WindowOptionItem.Empty;
-            item.SetSelectedWindowSilently(initial);
+            var item = new ZoneAssignmentItemViewModel(i, OnZoneSelectionChanged);
+            if (previous.TryGetValue(i, out WindowOptionItem? prev) && prev is not null && WindowOptions.Contains(prev))
+                item.SetSelectedWindowSilently(prev);
             ZoneAssignments.Add(item);
         }
 
         UpdateZoneLabels();
+        RaiseCommandStates();
     }
 
-    private void OnZoneWindowSelectionChanged(ZoneAssignmentItemViewModel changedZone, WindowOptionItem? selected)
+    private void OnZoneSelectionChanged(ZoneAssignmentItemViewModel changedZone, WindowOptionItem? selected)
     {
         if (selected?.Identity is WindowIdentity chosenId)
         {
@@ -1667,31 +1055,26 @@ internal sealed class MainViewModel : ObservableObject
 
     private void UpdateZoneLabels()
     {
-        var labels = new Dictionary<int, string>();
-        foreach (ZoneAssignmentItemViewModel zone in ZoneAssignments)
+        var dict = new Dictionary<int, string>();
+        foreach (ZoneAssignmentItemViewModel z in ZoneAssignments)
         {
-            if (zone.SelectedWindow?.Identity is not null)
-                labels[zone.ZoneIndex] = zone.SelectedWindow.DisplayName;
+            if (z.SelectedWindow?.Identity is not null)
+                dict[z.ZoneIndex] = z.SelectedWindow.DisplayName;
         }
 
-        ZoneLabels = labels;
+        ZoneLabels = dict;
     }
 
     private void RecomputeAllPreviews()
     {
-        MonitorInfo? monitor = SelectedMonitor?.Monitor;
+        MonitorInfo? targetMonitor = SelectedMonitor?.Monitor;
         var gaps = new GapSettings(OuterGapDip, InnerGapDip);
-
-        foreach (LayoutPresetItemViewModel preset in Layouts)
+        PhysicalRect previewArea = targetMonitor?.WorkArea ?? new PhysicalRect(0, 0, 1920, 1080);
+        SnapSpace.Core.Geometry.DpiScale previewDpi = targetMonitor?.Dpi ?? SnapSpace.Core.Geometry.DpiScale.Standard;
+        foreach (LayoutPresetItemViewModel item in Layouts)
         {
-            if (monitor is null)
-            {
-                preset.PreviewLayout = null;
-                continue;
-            }
-
-            LayoutComputationResult res = LayoutEngine.Compute(preset.Definition, gaps, monitor.WorkArea, monitor.Dpi);
-            preset.PreviewLayout = res.IsSuccess ? res.Layout : null;
+            LayoutComputationResult comp = LayoutEngine.Compute(item.Definition, gaps, previewArea, previewDpi);
+            item.PreviewLayout = comp.IsSuccess ? comp.Layout : null;
         }
 
         RecomputeCurrentPreview();
@@ -1702,40 +1085,62 @@ internal sealed class MainViewModel : ObservableObject
         if (SelectedMonitor is null || SelectedLayout is null)
         {
             CurrentPreviewLayout = null;
-            LayoutValidationError = "Không tìm thấy màn hình khả dụng.";
+            LayoutValidationError = null;
             return;
         }
 
-        LayoutComputationResult res = LayoutEngine.Compute(
+        var gaps = new GapSettings(OuterGapDip, InnerGapDip);
+        LayoutComputationResult result = LayoutEngine.Compute(
             SelectedLayout.Definition,
-            new GapSettings(OuterGapDip, InnerGapDip),
+            gaps,
             SelectedMonitor.Monitor.WorkArea,
             SelectedMonitor.Monitor.Dpi);
 
-        if (res.IsSuccess && res.Layout is not null)
+        if (result.IsSuccess && result.Layout is not null)
         {
-            CurrentPreviewLayout = res.Layout;
+            CurrentPreviewLayout = result.Layout;
             LayoutValidationError = null;
         }
         else
         {
             CurrentPreviewLayout = null;
-            LayoutValidationError = res.ErrorMessage ?? "Khoảng cách quá lớn so với kích thước màn hình.";
+            LayoutValidationError = result.ErrorMessage ?? "Khoảng cách quá lớn so với kích thước màn hình.";
         }
     }
 
-    private void SetStatus(string message, StatusSeverity severity)
+    private string GetHotkeyDisplay(HotkeyAction action)
     {
-        StatusMessage = message;
-        StatusSeverity = severity;
+        IReadOnlyDictionary<HotkeyAction, HotkeyGesture> map = runtime.GetHotkeysSnapshot();
+        return map.TryGetValue(action, out HotkeyGesture g) ? g.FormatDisplay() : string.Empty;
+    }
+
+    private void RaiseHotkeyDisplayProperties()
+    {
+        OnPropertyChanged(nameof(QuickLayoutHotkeyDisplay));
+        OnPropertyChanged(nameof(UndoHotkeyDisplay));
+        OnPropertyChanged(nameof(SnapLeftHotkeyDisplay));
+        OnPropertyChanged(nameof(SnapRightHotkeyDisplay));
+        OnPropertyChanged(nameof(HotkeyStatusMessage));
+    }
+
+    private void RaiseAllSettingsProperties()
+    {
+        OnPropertyChanged(nameof(SelectedThemeMode));
+        OnPropertyChanged(nameof(SelectedColorPalette));
+        OnPropertyChanged(nameof(AllowRestoreMaximized));
+        OnPropertyChanged(nameof(EnableGlobalHotkeys));
+        OnPropertyChanged(nameof(EnableShiftDragOverlay));
+        OnPropertyChanged(nameof(CloseToTray));
+        OnPropertyChanged(nameof(StartWithWindows));
+        OnPropertyChanged(nameof(StartMinimizedToTray));
+        OnPropertyChanged(nameof(EnableAnimations));
+        OnPropertyChanged(nameof(AutoSwitchDisplayProfiles));
+        OnPropertyChanged(nameof(NotifyOnDisplayProfileChange));
+        OnPropertyChanged(nameof(ShowStartupConsentPrompt));
     }
 
     private void RaiseCommandStates()
     {
-        OnPropertyChanged(nameof(CanApply));
-        OnPropertyChanged(nameof(CanUndo));
-        OnPropertyChanged(nameof(CanEditSelectedLayout));
-        OnPropertyChanged(nameof(CanDeleteSelectedLayout));
         RefreshCommand.RaiseCanExecuteChanged();
         AutoAssignCommand.RaiseCanExecuteChanged();
         ResetGapsCommand.RaiseCanExecuteChanged();
@@ -1745,5 +1150,73 @@ internal sealed class MainViewModel : ObservableObject
         DuplicateLayoutCommand.RaiseCanExecuteChanged();
         EditCustomLayoutCommand.RaiseCanExecuteChanged();
         DeleteCustomLayoutCommand.RaiseCanExecuteChanged();
+        ResetHotkeysCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(CanApply));
+        OnPropertyChanged(nameof(CanUndo));
+        OnPropertyChanged(nameof(CanEditSelectedLayout));
+        OnPropertyChanged(nameof(CanDeleteSelectedLayout));
+    }
+
+    private void SetStatus(string message, StatusSeverity severity)
+    {
+        StatusMessage = message;
+        StatusSeverity = severity;
+    }
+
+    private void OnRuntimeStateChanged(object? sender, EventArgs e)
+    {
+        if (disposed)
+            return;
+
+        if (uiDispatcher is not null && !uiDispatcher.CheckAccess())
+            uiDispatcher.BeginInvoke(SyncAllFromRuntime);
+        else
+            SyncAllFromRuntime();
+    }
+
+    private void OnRuntimeThemeChanged(object? sender, (AppThemeMode ThemeMode, AppColorPalette Palette) args)
+    {
+        if (disposed)
+            return;
+        ThemeChanged?.Invoke(this, args.ThemeMode);
+    }
+
+    private void OnRuntimeDisplayProfileNotification(object? sender, (string Title, string Message) args)
+    {
+        if (!disposed)
+            DisplayProfileNotificationRequested?.Invoke(this, args);
+    }
+
+    private void OnRuntimeExitRequested(object? sender, EventArgs e)
+    {
+        if (!disposed)
+            ExitRequested?.Invoke(this, e);
+    }
+
+    private void OnRuntimeStatusChanged(object? sender, (string Message, StatusSeverity Severity) args)
+    {
+        if (disposed)
+            return;
+
+        if (uiDispatcher is not null && !uiDispatcher.CheckAccess())
+            uiDispatcher.BeginInvoke(() => SetStatus(args.Message, args.Severity));
+        else
+            SetStatus(args.Message, args.Severity);
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+            return;
+
+        disposed = true;
+        runtime.StateChanged -= OnRuntimeStateChanged;
+        runtime.ThemeChanged -= OnRuntimeThemeChanged;
+        runtime.DisplayProfileNotificationRequested -= OnRuntimeDisplayProfileNotification;
+        runtime.ExitRequested -= OnRuntimeExitRequested;
+        runtime.StatusChanged -= OnRuntimeStatusChanged;
+
+        if (ownsRuntime)
+            runtime.Dispose();
     }
 }
